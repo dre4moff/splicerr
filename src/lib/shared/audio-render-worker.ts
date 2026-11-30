@@ -1,9 +1,14 @@
 import { SimpleFilter, SoundTouch, WebAudioBufferSource } from "soundtouchjs"
 
-import { spectralStretch } from "./spectral-stretch"
+import { spectralStretch, warmupSpectralStretch } from "./spectral-stretch"
 import type { StretchProfile } from "./stretch-profile.svelte"
 
+type WarmupRequest = {
+    kind: "warmup"
+}
+
 type RenderRequest = {
+    kind?: "render"
     id: number
     profile?: StretchProfile
     channels: Float32Array[]
@@ -248,8 +253,12 @@ async function renderToWav(request: RenderRequest) {
     }
 }
 
-self.onmessage = async (event: MessageEvent<RenderRequest>) => {
+self.onmessage = async (event: MessageEvent<RenderRequest | WarmupRequest>) => {
     const request = event.data
+    if (request.kind === "warmup") {
+        void warmupSpectralStretch().catch(() => {})
+        return
+    }
 
     try {
         const { wavData, durationSeconds } = await renderToWav(request)

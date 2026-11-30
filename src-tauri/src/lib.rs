@@ -1,12 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::UdpSocket;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use base64::Engine;
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
@@ -63,9 +62,13 @@ const BRIDGE_INIT_JS: &str = r#"
     });
     core.invoke("splice_bridge_ready");
   }
-  var timer = setInterval(function () {
-    if (apiReady()) { clearInterval(timer); start(); }
-  }, 50);
+  if (apiReady()) {
+    start();
+  } else {
+    var timer = setInterval(function () {
+      if (apiReady()) { clearInterval(timer); start(); }
+    }, 10);
+  }
 })();
 "#;
 
@@ -95,6 +98,316 @@ struct BridgeState {
 struct DawAudioState {
     socket: UdpSocket,
     counter: AtomicU64,
+}
+
+const MAX_MEM_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DISK_CACHE_BYTES: u64 = 200 * 1024 * 1024;
+const TARGET_DISK_CACHE_BYTES: u64 = 160 * 1024 * 1024;
+const MAX_CACHEABLE_ITEM_BYTES: usize = 8 * 1024 * 1024;
+const MAX_MEDIA_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Default)]
+struct LruByteCache {
+    entries: HashMap<String, Vec<u8>>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+}
+
+impl LruByteCache {
+    fn get(&mut self, key: &str) -> Option<Vec<u8>> {
+        let data = self.entries.get(key)?.clone();
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key.to_string());
+        Some(data)
+    }
+
+    fn insert(&mut self, key: String, value: Vec<u8>) {
+        if value.len() > MAX_CACHEABLE_ITEM_BYTES {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.len());
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        }
+        self.total_bytes += value.len();
+        self.entries.insert(key.clone(), value);
+        self.order.push_back(key);
+
+        while self.total_bytes > MAX_MEM_CACHE_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            }
+        }
+    }
+}
+
+/// Shared persistent HTTP client with connection pooling, TCP keep-alive, and
+/// a two-tier (64 MiB RAM + 200 MiB appCacheDir SSD) content-addressed cache
+/// for Splice S3/CDN audio previews and waveforms.
+struct FastHttpState {
+    client: reqwest::Client,
+    mem_cache: Mutex<LruByteCache>,
+    disk_cache_dir: Mutex<Option<PathBuf>>,
+    disk_write_counter: AtomicU64,
+}
+
+impl FastHttpState {
+    fn new() -> Result<Self, String> {
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                attempt.stop()
+            } else if is_allowed_media_url(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error("Redirect target host not allowed")
+            }
+        });
+
+        let client = reqwest::Client::builder()
+            .pool_max_idle_per_host(16)
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30))
+            .tcp_nodelay(true)
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(25))
+            .redirect(redirect_policy)
+            .build()
+            .map_err(|e| format!("Failed to initialize fast HTTP client: {e}"))?;
+
+        Ok(Self {
+            client,
+            mem_cache: Mutex::new(LruByteCache::default()),
+            disk_cache_dir: Mutex::new(None),
+            disk_write_counter: AtomicU64::new(0),
+        })
+    }
+
+    fn set_disk_cache_dir(&self, dir: PathBuf) {
+        if std::fs::create_dir_all(&dir).is_ok() {
+            if let Ok(mut guard) = self.disk_cache_dir.lock() {
+                *guard = Some(dir);
+            }
+        }
+    }
+
+    fn disk_cache_path(&self, key: &str) -> Option<PathBuf> {
+        let guard = self.disk_cache_dir.lock().ok()?;
+        guard.as_ref().map(|dir| dir.join(key))
+    }
+}
+
+/// Deterministic 128-bit dual FNV-1a key of `host + path` (ignoring expiring
+/// S3 presigned query signatures so cached previews survive restarts/rotations).
+fn media_cache_key(url: &reqwest::Url) -> String {
+    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = url.path();
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for &b in host.as_bytes().iter().chain(b"/".iter()).chain(path.as_bytes()) {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 = h2.wrapping_mul(0x100000001b3);
+        h2 ^= b as u64;
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+fn prune_disk_cache(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_size: u64 = 0;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                let len = meta.len();
+                let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                total_size = total_size.saturating_add(len);
+                files.push((path, len, modified));
+            }
+        }
+    }
+
+    if total_size <= MAX_DISK_CACHE_BYTES {
+        return;
+    }
+
+    // Remove oldest files first until below TARGET_DISK_CACHE_BYTES.
+    files.sort_by_key(|(_, _, modified)| *modified);
+    for (path, len, _) in files {
+        if total_size <= TARGET_DISK_CACHE_BYTES {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total_size = total_size.saturating_sub(len);
+        }
+    }
+}
+
+/// Strict HTTPS allowlist restricting `fast_fetch_bytes` (and any HTTP redirects)
+/// exclusively to Splice-owned media CDN hosts and S3 buckets.
+fn is_allowed_media_url(url: &reqwest::Url) -> bool {
+    if url.scheme() != "https" || url.port().is_some() {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.to_ascii_lowercase();
+    if host == "splice.com" || host.ends_with(".splice.com") {
+        return true;
+    }
+    if host == "splice-res.cloudinary.com" {
+        return true;
+    }
+    if host == "spliceproduction.s3.amazonaws.com"
+        || (host.starts_with("spliceproduction.s3.") && host.ends_with(".amazonaws.com"))
+    {
+        return true;
+    }
+    if (host == "s3.amazonaws.com"
+        || (host.starts_with("s3-") && host.ends_with(".amazonaws.com"))
+        || (host.starts_with("s3.") && host.ends_with(".amazonaws.com")))
+        && url.path().starts_with("/spliceblob.splice.com/")
+    {
+        return true;
+    }
+    false
+}
+
+/// Feature: Instant media fetcher with two-tier caching (L1 64 MiB RAM LRU +
+/// L2 200 MiB appCacheDir SSD LRU) and a shared L3 keep-alive HTTP connection
+/// pool. Returns raw bytes in a single IPC call without writing to Samples Dir.
+#[tauri::command]
+async fn fast_fetch_bytes(
+    app: tauri::AppHandle,
+    url: String,
+) -> Result<tauri::ipc::Response, String> {
+    let parsed = reqwest::Url::parse(&url).map_err(|e| format!("Invalid URL: {e}"))?;
+    if !is_allowed_media_url(&parsed) {
+        return Err(format!("Host not allowed: {}", parsed.host_str().unwrap_or("")));
+    }
+
+    let key = media_cache_key(&parsed);
+    let state = app.state::<FastHttpState>();
+
+    // L1: In-memory LRU hit (~0.05ms)
+    if let Ok(mut cache) = state.mem_cache.lock() {
+        if let Some(hit) = cache.get(&key) {
+            return Ok(tauri::ipc::Response::new(hit));
+        }
+    }
+
+    // L2: Local SSD cache hit (~0.5-1.5ms, survives app restarts & URL rotation)
+    if let Some(disk_path) = state.disk_cache_path(&key) {
+        let read_path = disk_path.clone();
+        if let Ok(Ok(bytes)) =
+            tauri::async_runtime::spawn_blocking(move || std::fs::read(&read_path)).await
+        {
+            if !bytes.is_empty() && bytes.len() <= MAX_CACHEABLE_ITEM_BYTES {
+                if let Ok(mut cache) = state.mem_cache.lock() {
+                    cache.insert(key, bytes.clone());
+                }
+                return Ok(tauri::ipc::Response::new(bytes));
+            }
+        }
+    }
+
+    // L3: Warm keep-alive pooled HTTP fetch
+    let client = state.client.clone();
+    let response = client
+        .get(parsed)
+        .send()
+        .await
+        .map_err(|e| format!("Network error: {e}"))?;
+
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!(
+            "HTTP {} {}",
+            status.as_u16(),
+            status.canonical_reason().unwrap_or("")
+        ));
+    }
+
+    if let Some(len) = response.content_length() {
+        if len > MAX_MEDIA_RESPONSE_BYTES as u64 {
+            return Err("Media response exceeds maximum allowed size".into());
+        }
+    }
+
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|e| format!("Failed reading response body: {e}"))?
+        .to_vec();
+
+    if bytes.len() > MAX_MEDIA_RESPONSE_BYTES {
+        return Err("Media response exceeds maximum allowed size".into());
+    }
+
+    if bytes.len() <= MAX_CACHEABLE_ITEM_BYTES && !bytes.is_empty() {
+        if let Ok(mut cache) = state.mem_cache.lock() {
+            cache.insert(key.clone(), bytes.clone());
+        }
+
+        if let Some(disk_path) = state.disk_cache_path(&key) {
+            let seq = state.disk_write_counter.fetch_add(1, Ordering::Relaxed);
+            let write_bytes = bytes.clone();
+            let cache_dir = disk_path.parent().map(|p| p.to_path_buf());
+            tauri::async_runtime::spawn_blocking(move || {
+                let tmp_path = disk_path.with_extension(format!("{seq}.tmp"));
+                if std::fs::write(&tmp_path, &write_bytes).is_ok() {
+                    if std::fs::rename(&tmp_path, &disk_path).is_err() {
+                        let _ = std::fs::remove_file(&tmp_path);
+                    }
+                }
+                if seq % 60 == 59 {
+                    if let Some(dir) = cache_dir {
+                        prune_disk_cache(&dir);
+                    }
+                }
+            });
+        }
+    }
+
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// Feature: Startup TLS pre-warming.
+/// Opens two warm keep-alive sockets per primary Splice S3 host during app
+/// setup so the first waveforms and sample auditions skip cold TLS handshakes.
+fn prewarm_media_connections(client: reqwest::Client) {
+    let hosts = [
+        "https://spliceproduction.s3.us-west-1.amazonaws.com/",
+        "https://s3-us-west-1.amazonaws.com/spliceblob.splice.com/",
+        "https://spliceblob.splice.com/",
+    ];
+    for url in hosts {
+        let client = client.clone();
+        tauri::async_runtime::spawn(async move {
+            // Establish two warm keep-alive sockets per primary S3 host in
+            // parallel while the hidden GraphQL bridge initializes.
+            let _ = tokio::join!(client.head(url).send(), client.head(url).send());
+        });
+    }
 }
 
 impl DawAudioState {
@@ -698,10 +1011,12 @@ pub fn run() {
         .plugin(tauri_plugin_drag::init())
         .manage(BridgeState::default())
         .manage(DawAudioState::new().expect("failed to initialize DAW audio sender"))
+        .manage(FastHttpState::new().expect("failed to initialize fast HTTP client"))
         .invoke_handler(tauri::generate_handler![
             splice_graphql,
             splice_response,
             splice_bridge_ready,
+            fast_fetch_bytes,
             daw_audio_chunk,
             daw_load_sample,
             daw_set_playback_enabled,
@@ -722,6 +1037,11 @@ pub fn run() {
         })
         .setup(|app| {
             start_daw_sync_listener(app.handle().clone())?;
+            let fast_http = app.state::<FastHttpState>();
+            if let Ok(cache_dir) = app.path().app_cache_dir() {
+                fast_http.set_disk_cache_dir(cache_dir.join("media_cache"));
+            }
+            prewarm_media_connections(fast_http.client.clone());
 
             // Hidden webview parked on the Splice GraphQL host. Navigating here
             // (a 400 JSON page) makes Cloudflare hand out a `__cf_bm` cookie for

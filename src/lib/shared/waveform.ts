@@ -1,19 +1,46 @@
-import { fetch as tauriFetch } from "@tauri-apps/plugin-http"
+/**
+ * Feature: Pooled high-concurrency waveform loader with audio-priority yielding.
+ * Fetches up to 8 waveforms concurrently over the shared Rust keep-alive pool
+ * and caches 256 SVG paths, pausing new background waveform requests while an
+ * interactive audio audition is actively loading.
+ */
 import pako from "pako"
+import { fastFetchBytes } from "./fast-fetch"
+import { loading } from "./loading.svelte"
 
 const MAX_POINTS = 512
-const MAX_CACHED_PATHS = 128
-const MAX_DOWNLOADS = 4
+const MAX_CACHED_PATHS = 256
+const MAX_DOWNLOADS = 8
 const cache = new Map<string, string>()
 type Job = { controller: AbortController; promise: Promise<string>; users: number }
 const pending = new Map<string, Job>()
 let active = 0
+let resumeTimer: ReturnType<typeof setTimeout> | null = null
 const queue: (() => void)[] = []
 const aborted = () => new DOMException("Waveform cancelled", "AbortError")
 
+function pumpQueue() {
+    if (queue.length === 0) return
+    if (loading.samplesCount > 0) {
+        if (resumeTimer === null) {
+            resumeTimer = setTimeout(() => {
+                resumeTimer = null
+                pumpQueue()
+            }, 30)
+        }
+        return
+    }
+    while (active < MAX_DOWNLOADS && queue.length > 0 && loading.samplesCount === 0) {
+        queue.shift()?.()
+    }
+}
+
 async function acquire(signal: AbortSignal) {
     if (signal.aborted) throw aborted()
-    if (active < MAX_DOWNLOADS) { active++; return }
+    if (active < MAX_DOWNLOADS && loading.samplesCount === 0) {
+        active++
+        return
+    }
     await new Promise<void>((resolve, reject) => {
         const cancel = () => {
             const index = queue.indexOf(start)
@@ -27,12 +54,13 @@ async function acquire(signal: AbortSignal) {
         }
         queue.push(start)
         signal.addEventListener("abort", cancel, { once: true })
+        pumpQueue()
     })
 }
 
 function release() {
-    active--
-    queue.shift()?.()
+    active = Math.max(0, active - 1)
+    pumpQueue()
 }
 
 export function waveformPath(values: unknown) {
@@ -60,12 +88,7 @@ async function download(src: string, signal: AbortSignal) {
     await acquire(signal)
     try {
         if (signal.aborted) throw aborted()
-        const response = await fetch(src, { signal }).catch((error) => {
-            if (signal.aborted) throw error
-            return tauriFetch(src, { signal })
-        })
-        if (!response.ok) throw new Error(`Waveform download failed (${response.status})`)
-        const bytes = new Uint8Array(await response.arrayBuffer())
+        const bytes = await fastFetchBytes(src, signal)
         if (signal.aborted) throw aborted()
         const text = bytes[0] === 0x1f && bytes[1] === 0x8b
             ? pako.inflate(bytes, { to: "string" }) : new TextDecoder().decode(bytes)

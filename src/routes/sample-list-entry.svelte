@@ -11,11 +11,26 @@
     import { buttonVariants } from "$lib/components/ui/button/index.js"
     import * as Tooltip from "$lib/components/ui/tooltip/index.js"
     import LoaderCircle from "lucide-svelte/icons/loader-circle"
-    import { dataStore, toggleSearchTag, searchTagCount } from "$lib/shared/store.svelte"
+    import {
+        dataStore,
+        prefetchPlaybackPreview,
+        toggleSearchTag,
+        searchTagCount,
+    } from "$lib/shared/store.svelte"
     import { cn, formatKey } from "$lib/utils"
+    import { getSampleWaveformUrl } from "$lib/shared/fast-fetch"
     import { loading } from "$lib/shared/loading.svelte"
     import { assetIcons } from "$lib/shared/icons.svelte"
-    import { handleSampleDrag, prefetchSampleDrag } from "$lib/shared/drag.svelte"
+    import {
+        checkSampleDownloadedOnDisk,
+        deleteDownloadedSample,
+        handleSampleDrag,
+        isSampleDownloaded,
+        isSampleDownloading,
+        revealDownloadedSample,
+        revealOrDownloadSample,
+    } from "$lib/shared/drag.svelte"
+    import { openUrl } from "@tauri-apps/plugin-opener"
     import {
         dawSync,
         isDawTransportActive,
@@ -25,6 +40,9 @@
     import * as Popover from "$lib/components/ui/popover"
     import Plus from "lucide-svelte/icons/plus"
     import Check from "lucide-svelte/icons/check"
+    import Download from "lucide-svelte/icons/download"
+    import ExternalLink from "lucide-svelte/icons/external-link"
+    import FolderOpen from "lucide-svelte/icons/folder-open"
     import Heart from "lucide-svelte/icons/heart"
     import Ellipsis from "lucide-svelte/icons/ellipsis"
     import ChevronLeft from "lucide-svelte/icons/chevron-left"
@@ -39,6 +57,7 @@
         isLiked,
         openNewCollectionDialog,
         LIKES_UUID,
+        DOWNLOADS_UUID,
     } from "$lib/shared/collections.svelte"
 
     let {
@@ -62,8 +81,50 @@
 
     let menuOpen = $state(false)
     const liked = $derived(isLiked(sampleAsset.uuid))
+    const downloaded = $derived(isSampleDownloaded(sampleAsset))
+    const downloading = $derived(isSampleDownloading(sampleAsset))
     // Which view the three-dots popover shows: the root menu or the picker.
     let menuView = $state<"root" | "collections">("root")
+    let wasSelectedOnMouseDown = false
+    let hoverPrefetchTimer: number | null = null
+
+    $effect(() => {
+        return () => {
+            if (hoverPrefetchTimer !== null) {
+                window.clearTimeout(hoverPrefetchTimer)
+                hoverPrefetchTimer = null
+            }
+        }
+    })
+
+    const handleRowClick = (event: MouseEvent) => {
+        const target = event.target as HTMLElement | null
+        if (!target) return
+        if (target.closest('[role="presentation"],[aria-label="Waveform"],a')) {
+            return
+        }
+        const button = target.closest("button")
+        if (
+            button &&
+            button !== event.currentTarget &&
+            !button.hasAttribute("data-tooltip-trigger")
+        ) {
+            return
+        }
+
+        if (isDawTransportActive()) {
+            if (wasSelectedOnMouseDown) {
+                toggleDawSyncedPlayback()
+            } else {
+                setDawSyncedPlaybackEnabled(true)
+            }
+            return
+        }
+
+        playing
+            ? globalAudio.ref.pause()
+            : globalAudio.playSampleAsset(sampleAsset)
+    }
 
     const toggleInCollection = (colUuid: string) => {
         if (isSampleInCollection(colUuid, sampleAsset.uuid)) {
@@ -82,6 +143,11 @@
     })
 
     const pack = $derived(sampleAsset.parents.items[0])
+    const packSpliceUrl = $derived(
+        pack?.permalink_base_url && pack?.permalink_slug
+            ? `https://splice.com/sounds/packs/${pack.permalink_base_url}/${pack.permalink_slug}`
+            : null
+    )
     const name = $derived(sampleAsset.name.split("/").slice(-1)[0])
     const waveformProgress = $derived.by(() => {
         if (!selected) return 0
@@ -103,14 +169,13 @@
         return minutes + ":" + (seconds < 10 ? "0" : "") + seconds
     }
 
-    // Prepare the sample for dragging on press (not hover) so the native drag can
-    // start synchronously — doing the descramble/write inside dragstart crashes on
-    // macOS.
+    // Auditioning stays strictly in temporary cache; files are only written to
+    // the Samples Directory when the user explicitly clicks Download or drags.
 </script>
 
-<!-- The row prepares native dragging on press; its play/menu controls and the
-     scroll area's keyboard handler provide the keyboard actions. -->
-<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<!-- Clicking a row auditions from cache; native dragging or the Download button
+     explicitly saves the WAV into Samples Directory. -->
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_click_events_have_key_events -->
 <div
     class={cn(
         "glass-row flex h-[72px] gap-4 items-center justify-between p-2 rounded-2xl focus:outline-none cursor-grab",
@@ -122,12 +187,29 @@
     tabindex="-1"
     role="group"
     aria-label={name}
-    onmousedown={() => {
-        globalAudio.selectSampleAsset(sampleAsset, false)
-        if (!dawSync.connected) {
-            prefetchSampleDrag(sampleAsset)
+    onmouseenter={() => {
+        checkSampleDownloadedOnDisk(sampleAsset)
+        if (dawSync.connected) return
+        if (hoverPrefetchTimer !== null) window.clearTimeout(hoverPrefetchTimer)
+        hoverPrefetchTimer = window.setTimeout(() => {
+            hoverPrefetchTimer = null
+            prefetchPlaybackPreview(sampleAsset)
+        }, 60)
+    }}
+    onmouseleave={() => {
+        if (hoverPrefetchTimer !== null) {
+            window.clearTimeout(hoverPrefetchTimer)
+            hoverPrefetchTimer = null
         }
     }}
+    onmousedown={() => {
+        wasSelectedOnMouseDown = selected
+        globalAudio.selectSampleAsset(sampleAsset, false)
+        if (!dawSync.connected) {
+            prefetchPlaybackPreview(sampleAsset, { eager: true })
+        }
+    }}
+    onclick={handleRowClick}
     ondragstart={(event) => handleSampleDrag(event, sampleAsset)}
 >
     <PackPreview {pack} size={11} {onopenpack} />
@@ -204,7 +286,7 @@
         </div>
     </div>
     <Waveform
-        src={sampleAsset.files[1]?.url ?? ""}
+        src={getSampleWaveformUrl(sampleAsset)}
         progress={waveformProgress}
         onseek={(progress) => {
             if (isDawTransportActive()) {
@@ -245,6 +327,29 @@
             <Heart size="16" fill={liked ? "currentColor" : "none"} />
         </Button>
 
+        <Button
+            variant="ghost"
+            size="icon"
+            class={cn(
+                "size-8",
+                downloaded ? "text-green-500" : "text-muted-foreground"
+            )}
+            title={downloading
+                ? "Downloading..."
+                : downloaded
+                  ? "Downloaded (click to reveal in folder)"
+                  : "Download sample"}
+            onclick={() => revealOrDownloadSample(sampleAsset)}
+        >
+            {#if downloading}
+                <LoaderCircle size="16" class="animate-spin" />
+            {:else if downloaded}
+                <Check size="16" />
+            {:else}
+                <Download size="16" />
+            {/if}
+        </Button>
+
         <Popover.Root
             bind:open={menuOpen}
             onOpenChange={(open) => {
@@ -268,7 +373,40 @@
                     >
                         <ListPlus size="16" /> Add to collection
                     </button>
-                    {#if collectionUuid && collectionUuid !== LIKES_UUID}
+                    {#if packSpliceUrl}
+                        <button
+                            class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-sm hover:bg-muted text-left"
+                            onclick={() => {
+                                menuOpen = false
+                                void openUrl(packSpliceUrl)
+                            }}
+                        >
+                            <ExternalLink size="16" /> Open pack on Splice
+                        </button>
+                    {/if}
+                    {#if downloaded}
+                        <div class="border-t border-border my-1"></div>
+                        <button
+                            class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-sm hover:bg-muted text-left"
+                            onclick={() => {
+                                menuOpen = false
+                                void revealDownloadedSample(sampleAsset)
+                            }}
+                        >
+                            <FolderOpen size="16" /> Show in Finder
+                        </button>
+                        <button
+                            class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-sm text-destructive hover:bg-muted text-left"
+                            onclick={() => {
+                                menuOpen = false
+                                void deleteDownloadedSample(sampleAsset)
+                            }}
+                        >
+                            <Trash2 size="16" /> Delete download
+                        </button>
+                    {/if}
+                    {#if collectionUuid && collectionUuid !== LIKES_UUID && collectionUuid !== DOWNLOADS_UUID}
+                        <div class="border-t border-border my-1"></div>
                         <button
                             class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-sm text-destructive hover:bg-muted text-left"
                             onclick={() => {

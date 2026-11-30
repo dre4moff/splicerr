@@ -2,6 +2,13 @@ import createSignalsmith, { type SignalsmithModule } from "./generated/signalsmi
 
 let engine: Promise<SignalsmithModule> | null = null
 
+export async function warmupSpectralStretch(): Promise<void> {
+    await (engine ??= createSignalsmith().catch((error) => {
+        engine = null
+        throw error
+    }))
+}
+
 /** Offline processing in the render worker; no AudioWorklet or external service. */
 export async function spectralStretch(
     channels: Float32Array[], sampleRate: number, semitones: number,

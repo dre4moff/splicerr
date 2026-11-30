@@ -1,5 +1,5 @@
 import type { SampleAsset } from "$lib/splice/types"
-import { join, dirname } from "@tauri-apps/api/path"
+import { appCacheDir, join, dirname } from "@tauri-apps/api/path"
 import { exists, create, mkdir, rename, remove } from "@tauri-apps/plugin-fs"
 import {
     getDescrambledSampleBytes,
@@ -23,12 +23,22 @@ import { stretchProfileFor, renderProfileKey } from "./stretch-profile.svelte"
 export type DawStretchedSample = {
     path: string
     durationSeconds: number
+    previewSlot?: number
 }
 
 type EncodeOptions = {
     shouldCancel?: () => boolean
     releaseSourceAfterRender?: boolean
     signal?: AbortSignal
+    usePreviewCache?: boolean
+}
+
+let loadedDawPreviewSlot = 0
+
+export function markDawPreviewSlotLoaded(slot: number | undefined) {
+    if (slot === 0 || slot === 1) {
+        loadedDawPreviewSlot = slot
+    }
 }
 
 const sanitizePath = (path: string) => path.replace(/[^a-zA-Z0-9#_\-\.\/]/g, "_")
@@ -44,7 +54,7 @@ const withSuffix = (name: string, suffix: string) => {
 
 const sampleAssetPath = (sampleAsset: SampleAsset, suffix = "") =>
     sanitizePath(
-        `${sampleAsset.parents.items[0].name}/${withSuffix(sampleAsset.name, suffix)}`
+        `${sampleAsset.parents?.items?.[0]?.name || "Uncategorized"}/${withSuffix(sampleAsset.name, suffix)}`
     )
 
 async function ensureFileDirectoryExists(filePath: string) {
@@ -201,6 +211,18 @@ export async function encodeSampleWav(
     ).wavData
 }
 
+export async function savedSamplePath(sampleAsset: SampleAsset): Promise<string | null> {
+    if (!config.samples_dir || !isSamplesDirValid()) return null
+    const semitones = semitonesFor(sampleAsset)
+    return await join(
+        config.samples_dir,
+        sampleAssetPath(
+            sampleAsset,
+            `${transposeSuffix(semitones)}${semitones ? `_${renderProfileKey(sampleAsset)}` : ""}`
+        )
+    )
+}
+
 export async function saveSample(sampleAsset: SampleAsset) {
     const semitones = semitonesFor(sampleAsset)
     const absolutePath = await absoluteSamplePath(
@@ -241,13 +263,16 @@ export async function saveDawStretchedSampleInfo(
             ? Number(dawBpm.toFixed(2)) / sourceBpm
             : tempoMultiplierFor(sampleAsset)
     const suffix = `${transposeSuffix(semitones)}_daw_${renderProfileKey(sampleAsset)}_${dawBpm.toFixed(2)}bpm_${tempoMultiplierFor(sampleAsset)}x_${config.cut_mp3_delay ? "cut" : "raw"}`
-    const absolutePath = await absoluteSamplePath(sampleAsset, suffix)
+    const previewSlot = options.usePreviewCache ? loadedDawPreviewSlot ^ 1 : undefined
+    const absolutePath = options.usePreviewCache
+        ? await join(await appCacheDir(), `daw_preview_${previewSlot}.wav`)
+        : await absoluteSamplePath(sampleAsset, suffix)
 
     if (!absolutePath) {
         throw new Error("❌ Invalid path")
     }
 
-    if (await exists(absolutePath)) {
+    if (!options.usePreviewCache && (await exists(absolutePath))) {
         console.log("🗃️ DAW-stretched sample already exists at", absolutePath)
         if (options.shouldCancel?.()) {
             throw new DOMException("Sample render cancelled", "AbortError")
@@ -282,7 +307,7 @@ export async function saveDawStretchedSampleInfo(
 
     console.log("🎉 DAW-stretched sample saved!")
 
-    return { path: absolutePath, durationSeconds }
+    return { path: absolutePath, durationSeconds, previewSlot }
 }
 
 export async function saveDawStretchedSample(

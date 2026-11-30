@@ -14,9 +14,10 @@ import { SamplesSearch, querySplice } from "$lib/splice/api"
 
 const COLLECTIONS_FILE_NAME = "collections.json"
 
-// Reserved uuid for the built-in "Likes" collection. It always exists and
-// can't be renamed or deleted; the per-row heart toggles membership in it.
+// Reserved uuids for built-in collections. They always exist and can't be
+// renamed or deleted.
 export const LIKES_UUID = "likes"
+export const DOWNLOADS_UUID = "downloads"
 
 export type Collection = {
     uuid: string
@@ -28,6 +29,9 @@ export type Collection = {
     // are Splice signed CDN links that expire, so they are refreshed on demand
     // (see refreshCollectionUrls in store/api wiring) rather than trusted long-term.
     samples: Record<string, SampleAsset>
+    // For DOWNLOADS_UUID: tracks saved absolute file paths per sample uuid so
+    // external deletions in Finder/Explorer can be detected and pruned live.
+    file_paths?: Record<string, string[]>
 }
 
 export const collectionsStore = $state({
@@ -56,9 +60,14 @@ export const isSampleInCollection = (colUuid: string, sampleUuid: string) =>
 /** The built-in Likes collection (always present after load). */
 export const likesCollection = () => findCollection(LIKES_UUID)
 
-/** User-created collections, excluding the built-in Likes collection. */
+/** The built-in Downloads collection (live mirror of downloaded local samples). */
+export const downloadsCollection = () => findCollection(DOWNLOADS_UUID)
+
+/** User-created collections, excluding built-in system collections. */
 export const userCollections = () =>
-    collectionsStore.collections.filter((c) => c.uuid != LIKES_UUID)
+    collectionsStore.collections.filter(
+        (c) => c.uuid != LIKES_UUID && c.uuid != DOWNLOADS_UUID
+    )
 
 export const isLiked = (sampleUuid: string) =>
     isSampleInCollection(LIKES_UUID, sampleUuid)
@@ -71,16 +80,53 @@ export function toggleLike(asset: SampleAsset) {
     }
 }
 
-/** Creates the built-in Likes collection if it doesn't exist yet. */
-function ensureLikesCollection() {
-    if (findCollection(LIKES_UUID)) return
-    collectionsStore.collections.unshift({
-        uuid: LIKES_UUID,
-        name: "Likes",
-        created_at: Date.now(),
-        sample_uuids: [],
-        samples: {},
-    })
+/** Creates the built-in Likes & Downloads collections if they don't exist yet. */
+function ensureSystemCollections() {
+    if (!findCollection(LIKES_UUID)) {
+        collectionsStore.collections.unshift({
+            uuid: LIKES_UUID,
+            name: "Likes",
+            created_at: Date.now(),
+            sample_uuids: [],
+            samples: {},
+        })
+    }
+    if (!findCollection(DOWNLOADS_UUID)) {
+        collectionsStore.collections.unshift({
+            uuid: DOWNLOADS_UUID,
+            name: "Downloads",
+            created_at: Date.now(),
+            sample_uuids: [],
+            samples: {},
+            file_paths: {},
+        })
+    }
+}
+
+export function recordDownloadedSample(asset: SampleAsset, filePath: string) {
+    ensureSystemCollections()
+    const col = findCollection(DOWNLOADS_UUID)
+    if (!col) return
+    if (!col.file_paths) col.file_paths = {}
+    if (!col.sample_uuids.includes(asset.uuid)) {
+        col.sample_uuids.unshift(asset.uuid)
+    }
+    col.samples[asset.uuid] = $state.snapshot(asset) as SampleAsset
+    const paths = col.file_paths[asset.uuid] ?? (col.file_paths[asset.uuid] = [])
+    if (filePath && !paths.includes(filePath)) {
+        paths.push(filePath)
+    }
+    saveCollections()
+}
+
+export function removeDownloadedSample(sampleUuid: string) {
+    const col = findCollection(DOWNLOADS_UUID)
+    if (!col) return
+    const index = col.sample_uuids.indexOf(sampleUuid)
+    if (index != -1) col.sample_uuids.splice(index, 1)
+    delete col.samples[sampleUuid]
+    if (col.file_paths) delete col.file_paths[sampleUuid]
+    saveCollections()
 }
 
 export async function loadCollections() {
@@ -104,7 +150,7 @@ export async function loadCollections() {
             console.error("⚠️ Failed to parse collections, starting empty", error)
         }
     }
-    ensureLikesCollection()
+    ensureSystemCollections()
     collectionsStore.loaded = true
 }
 
@@ -134,7 +180,7 @@ export function createCollection(name: string): Collection {
 }
 
 export function renameCollection(uuid: string, name: string) {
-    if (uuid == LIKES_UUID) return
+    if (uuid == LIKES_UUID || uuid == DOWNLOADS_UUID) return
     const collection = findCollection(uuid)
     if (!collection) return
     collection.name = name.trim() || collection.name
@@ -142,7 +188,7 @@ export function renameCollection(uuid: string, name: string) {
 }
 
 export function deleteCollection(uuid: string) {
-    if (uuid == LIKES_UUID) return
+    if (uuid == LIKES_UUID || uuid == DOWNLOADS_UUID) return
     const index = collectionsStore.collections.findIndex((c) => c.uuid == uuid)
     if (index == -1) return
     collectionsStore.collections.splice(index, 1)

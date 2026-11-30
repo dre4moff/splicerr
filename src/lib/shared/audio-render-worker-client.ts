@@ -7,9 +7,10 @@ type RenderAudioOptions = {
     trimStartSeconds: number
     maxDurationSeconds: number | null
     signal?: AbortSignal
+    priority?: "high" | "background"
 }
 
-type WorkerRenderAudioOptions = Omit<RenderAudioOptions, "signal">
+type WorkerRenderAudioOptions = Omit<RenderAudioOptions, "signal" | "priority">
 
 type RenderRequest = WorkerRenderAudioOptions & {
     id: number
@@ -62,6 +63,15 @@ async function copyAudioBufferChannels(buffer: AudioBuffer, signal?: AbortSignal
         { length: buffer.numberOfChannels },
         () => new Float32Array(buffer.length)
     )
+    // Short/medium preview buffers (< ~34s) copy synchronously in < 0.5ms,
+    // avoiding unnecessary setTimeout(0) event-loop clamp delays.
+    if (buffer.length <= 1_500_000) {
+        for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
+            throwIfAborted(signal)
+            channels[channel].set(buffer.getChannelData(channel))
+        }
+        return channels
+    }
     const chunkFrames = 262_144
     for (let channel = 0; channel < buffer.numberOfChannels; channel++) {
         const source = buffer.getChannelData(channel)
@@ -141,6 +151,20 @@ function pumpQueue() {
     }
 }
 
+export function isAudioRenderWorkerIdle(): boolean {
+    return activeId === null && pending.size === 0
+}
+
+/** Spawns the audio worker and pre-compiles Signalsmith WASM during idle startup. */
+export function warmupAudioRenderWorker() {
+    if (typeof Worker === "undefined") return
+    try {
+        getWorker().postMessage({ kind: "warmup" })
+    } catch {
+        // ignore warmup failure
+    }
+}
+
 export function cancelAudioRenderWorker() {
     stopWorker()
     for (const job of pending.values()) {
@@ -154,7 +178,7 @@ export async function renderAudioBufferToWav(buffer: AudioBuffer, options: Rende
     throwIfAborted(options.signal)
     const channels = await copyAudioBufferChannels(buffer, options.signal)
     const id = nextId++
-    const { signal, ...workerOptions } = options
+    const { signal, priority, ...workerOptions } = options
     return new Promise<RenderResult>((resolve, reject) => {
         if (signal?.aborted) {
             reject(abortError())
@@ -170,13 +194,27 @@ export async function renderAudioBufferToWav(buffer: AudioBuffer, options: Rende
             reject(abortError())
             pumpQueue()
         }
-        pending.set(id, {
+        const newJob: RenderJob = {
             request: { id, channels, sampleRate: buffer.sampleRate, ...workerOptions },
             transfer: channels.map((channel) => channel.buffer as ArrayBuffer),
             resolve,
             reject,
             cleanup: () => signal?.removeEventListener("abort", onAbort),
-        })
+        }
+        if (priority === "high" && pending.size > 0) {
+            // Place interactive playback jobs ahead of any queued background jobs.
+            const entries = [...pending.entries()]
+            pending.clear()
+            for (const [existingId, existingJob] of entries) {
+                if (existingId === activeId) pending.set(existingId, existingJob)
+            }
+            pending.set(id, newJob)
+            for (const [existingId, existingJob] of entries) {
+                if (existingId !== activeId) pending.set(existingId, existingJob)
+            }
+        } else {
+            pending.set(id, newJob)
+        }
         signal?.addEventListener("abort", onAbort, { once: true })
         pumpQueue()
     })

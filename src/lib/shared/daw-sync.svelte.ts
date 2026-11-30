@@ -2,7 +2,10 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event"
 import { invoke } from "@tauri-apps/api/core"
 import type { SampleAsset } from "$lib/splice/types"
 import { globalAudio } from "$lib/shared/audio.svelte"
-import { saveDawStretchedSampleInfo } from "$lib/shared/files.svelte"
+import {
+    markDawPreviewSlotLoaded,
+    saveDawStretchedSampleInfo,
+} from "$lib/shared/files.svelte"
 import { semitonesFor } from "$lib/shared/transpose.svelte"
 
 import { config } from "./config.svelte"
@@ -373,6 +376,7 @@ async function syncPluginSample(immediate = false) {
             pluginSampleKey(asset, dawSync.bpm ?? 0) !== key
 
         const renderedSample = await saveDawStretchedSampleInfo(asset, dawBpm, {
+            usePreviewCache: true,
             shouldCancel,
             signal: abortController.signal,
         })
@@ -395,6 +399,7 @@ async function syncPluginSample(immediate = false) {
             sourceBpm: effectiveSampleBpm(asset) || null,
             renderedBpm: dawBpm,
         })
+        markDawPreviewSlotLoaded(renderedSample.previewSlot)
         await sendBridgePlaybackEnabled(bridgePlaybackEnabled)
         if (!shouldCancel()) loadedPluginSampleKey = key
     } catch (err) {

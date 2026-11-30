@@ -10,12 +10,16 @@
     import Smile from "lucide-svelte/icons/smile"
     import Ghost from "lucide-svelte/icons/ghost"
     import Library from "lucide-svelte/icons/library"
+    import Download from "lucide-svelte/icons/download"
+    import FolderOpen from "lucide-svelte/icons/folder-open"
     import Shuffle from "lucide-svelte/icons/shuffle"
     import Button from "$lib/components/ui/button/button.svelte"
     import ProgressLoading from "$lib/components/progress-loading.svelte"
     import Separator from "$lib/components/ui/separator/separator.svelte"
     import SortHeader from "$lib/components/sort-header.svelte"
     import ChevronDown from "lucide-svelte/icons/chevron-down"
+    import ChevronLeft from "lucide-svelte/icons/chevron-left"
+    import ChevronRight from "lucide-svelte/icons/chevron-right"
     import { cn } from "$lib/utils"
     import AssetCategorySelect from "$lib/components/asset-category-select.svelte"
     import BpmSelect from "$lib/components/bpm-select.svelte"
@@ -29,21 +33,38 @@
         storeCallbacks,
         queryStore,
         fetchAssets,
+        hydrateStartupCache,
+        markStartupInteracted,
         DEFAULT_SORT,
         randomSeed,
-        openPackSamples,
-        closePackSamples,
         fetchNextPage,
+        prefetchVisibleSamples,
         toggleSearchTag,
     } from "$lib/shared/store.svelte"
+    import {
+        backLabel,
+        bindHistoryScroll,
+        canGoBack,
+        canGoForward,
+        forwardLabel,
+        goBack,
+        goForward,
+        initNavigationHistory,
+        navigateToPack,
+        recordBrowseNavigation,
+    } from "$lib/shared/history.svelte"
+    import { warmupAudioRenderWorker } from "$lib/shared/audio-render-worker-client"
     import KeySelect from "$lib/components/key-select.svelte"
     import CollectionsSidebar from "$lib/components/collections-sidebar.svelte"
     import { viewStore, toggleCollectionTag } from "$lib/shared/view.svelte"
     import {
         collectionSamples,
+        DOWNLOADS_UUID,
         findCollection,
         removeSample,
     } from "$lib/shared/collections.svelte"
+    import { config } from "$lib/shared/config.svelte"
+    import { revealItemInDir } from "@tauri-apps/plugin-opener"
     import { dawSync, isDawTransportActive, toggleDawSyncedPlayback } from "$lib/shared/daw-sync.svelte"
     import type { PackAsset } from "$lib/splice/types"
 
@@ -198,10 +219,12 @@
     }
 
     const openPack = (pack: PackAsset) => {
-        viewStore.mode = "browse"
-        viewStore.collectionUuid = null
-        viewStore.tagFilter = []
-        openPackSamples(pack)
+        navigateToPack(pack)
+    }
+
+    const submitBrowseFilter = () => {
+        recordBrowseNavigation()
+        void fetchAssets()
     }
 
     const selectOrPlaySample = (sampleAsset: (typeof shownSamples)[number]) => {
@@ -255,24 +278,98 @@
     //             Number(dataStore.tags.includes(a.tag.uuid))
     //     )
 
+    let visiblePrefetchTimer: ReturnType<typeof setTimeout> | null = null
+    let lastVisibleKey = ""
+
+    function handleVisibleSamplesChange(visible: (typeof shownSamples)[number][]) {
+        if (dawSync.connected || visible.length === 0) return
+        const targetSlice = visible.slice(0, 14)
+        const key = targetSlice.map((s) => s.uuid).join(",")
+        if (key === lastVisibleKey) return
+        lastVisibleKey = key
+
+        if (visiblePrefetchTimer !== null) {
+            clearTimeout(visiblePrefetchTimer)
+            visiblePrefetchTimer = null
+        }
+
+        // First paint starts immediately; scrolling settles briefly (40ms)
+        // before warming visible rows + directional look-ahead over Rust pool.
+        const delay = dataStore.descrambledSamples.size === 0 ? 0 : 40
+        if (delay === 0) {
+            prefetchVisibleSamples(targetSlice)
+        } else {
+            visiblePrefetchTimer = setTimeout(() => {
+                visiblePrefetchTimer = null
+                prefetchVisibleSamples(targetSlice)
+            }, delay)
+        }
+    }
+
     onMount(() => {
         const viewport = viewportRef
         const onScroll = () => {
+            if (viewportRef.scrollTop > 40) {
+                markStartupInteracted()
+            }
             if (
                 viewStore.mode === "browse" &&
                 !loading.assets &&
                 viewportRef.scrollTop + viewportRef.clientHeight >=
-                    viewportRef.scrollHeight - viewportRef.clientHeight
+                    viewportRef.scrollHeight - viewportRef.clientHeight * 2.5
             ) {
                 void fetchNextPage()
             }
         }
         viewport.addEventListener("scroll", onScroll, { passive: true })
 
+        bindHistoryScroll(
+            () => viewportRef?.scrollTop ?? 0,
+            (top) => {
+                void tick().then(() => {
+                    viewportRef?.scrollTo({ top, behavior: "auto" })
+                })
+            }
+        )
+        initNavigationHistory()
+
+        const onWindowKeyDown = (event: KeyboardEvent) => {
+            if ((event.metaKey && event.key === "[") || (event.altKey && event.key === "ArrowLeft")) {
+                event.preventDefault()
+                void goBack()
+            } else if ((event.metaKey && event.key === "]") || (event.altKey && event.key === "ArrowRight")) {
+                event.preventDefault()
+                void goForward()
+            }
+        }
+        const onWindowMouseUp = (event: MouseEvent) => {
+            if (event.button === 3) {
+                event.preventDefault()
+                void goBack()
+            } else if (event.button === 4) {
+                event.preventDefault()
+                void goForward()
+            }
+        }
+        window.addEventListener("keydown", onWindowKeyDown)
+        window.addEventListener("mouseup", onWindowMouseUp)
+
         searchInputRef.focus()
 
+        // Hydrate cached default Browse snapshot synchronously (< 5ms) so
+        // waveforms & SSD-cached samples are playable immediately on launch,
+        // while live GraphQL refreshes in the background.
+        hydrateStartupCache()
         fetchAssets()
+        const warmupTimer = setTimeout(() => warmupAudioRenderWorker(), 350)
         return () => {
+            clearTimeout(warmupTimer)
+            if (visiblePrefetchTimer !== null) {
+                clearTimeout(visiblePrefetchTimer)
+                visiblePrefetchTimer = null
+            }
+            window.removeEventListener("keydown", onWindowKeyDown)
+            window.removeEventListener("mouseup", onWindowMouseUp)
             viewport.removeEventListener("scroll", onScroll)
             storeCallbacks.onbeforedataupdate = null
             storeCallbacks.onbeforetagsupdate = null
@@ -286,50 +383,109 @@
         <main class="flex min-h-0 flex-grow flex-col min-w-0">
     <div class="flex flex-shrink-0 flex-col px-5 pt-5 pb-3 gap-4">
         <div class="flex gap-3 justify-between items-center">
+            <!-- Feature: Persistent Splice-style Back/Forward history controls
+                 pinned to the top-left on every screen (Browse, Pack, Downloads,
+                 Likes, Collections) so users can step freely back and forth. -->
+            <div class="flex items-center gap-1 flex-shrink-0">
+                <Button
+                    variant="ghost"
+                    size="icon"
+                    class="size-9 rounded-full bg-white/[0.06] text-muted-foreground hover:bg-white/[0.14] hover:text-foreground disabled:opacity-30"
+                    disabled={!canGoBack()}
+                    title={backLabel()}
+                    aria-label={backLabel()}
+                    onclick={() => void goBack()}
+                >
+                    <ChevronLeft size="18" />
+                </Button>
+                <Button
+                    variant="ghost"
+                    size="icon"
+                    class="size-9 rounded-full bg-white/[0.06] text-muted-foreground hover:bg-white/[0.14] hover:text-foreground disabled:opacity-30"
+                    disabled={!canGoForward()}
+                    title={forwardLabel()}
+                    aria-label={forwardLabel()}
+                    onclick={() => void goForward()}
+                >
+                    <ChevronRight size="18" />
+                </Button>
+            </div>
             {#if view.kind === "browse"}
                 <SearchInput
                     bind:value={queryStore.query}
-                    onsubmit={fetchAssets}
+                    onsubmit={submitBrowseFilter}
                     class="max-w-[720px] flex-grow"
                     bind:inputRef={searchInputRef}
                 />
                 <KeySelect
                     bind:key={queryStore.key}
                     bind:chord_type={queryStore.chord_type}
-                    onselect={fetchAssets}
+                    onselect={submitBrowseFilter}
                 />
                 <BpmSelect
                     bind:bpm={queryStore.bpm}
                     bind:min_bpm={queryStore.min_bpm}
                     bind:max_bpm={queryStore.max_bpm}
-                    onsubmit={fetchAssets}
+                    onsubmit={submitBrowseFilter}
                 />
                 <AssetCategorySelect
                     bind:asset_category_slug={queryStore.asset_category_slug}
-                    onselect={fetchAssets}
+                    onselect={submitBrowseFilter}
                 />
             {:else}
-                <h2 class="flex-grow text-xl font-bold truncate">
-                    {activeCollection?.name ?? "Collection"}
-                </h2>
+                <div class="flex flex-grow items-center justify-between gap-3 min-w-0">
+                    <h2 class="text-xl font-bold truncate">
+                        {activeCollection?.name ?? "Collection"}
+                    </h2>
+                    {#if activeCollection?.uuid === DOWNLOADS_UUID && config.samples_dir}
+                        <Button
+                            variant="outline"
+                            size="sm"
+                            class="h-8 gap-1.5 text-xs shrink-0"
+                            onclick={() => {
+                                if (config.samples_dir) {
+                                    void revealItemInDir(config.samples_dir).catch(() => {})
+                                }
+                            }}
+                        >
+                            <FolderOpen size="14" />
+                            Open folder
+                        </Button>
+                    {/if}
+                </div>
             {/if}
         </div>
 
-        {#if view.kind === "browse" && queryStore.parent_asset_name}
-            <div class="flex items-center gap-2 text-sm text-muted-foreground">
-                <span class="truncate">
-                    Pack: <span class="font-medium text-foreground"
-                        >{queryStore.parent_asset_name}</span
-                    >
-                </span>
-                <Button
-                    variant="ghost"
-                    size="sm"
-                    class="h-7 px-2"
-                    onclick={closePackSamples}
-                >
-                    Clear
-                </Button>
+        {#if view.kind === "browse" && queryStore.parent_asset_pack}
+            {@const activePack = queryStore.parent_asset_pack}
+            {@const packTitle = activePack.name?.split("/").slice(-1)[0] ?? queryStore.parent_asset_name ?? "Pack"}
+            {@const packImg = activePack.files?.[0]?.url}
+            <div class="glass-panel flex items-center gap-3.5 rounded-[22px] p-3">
+                {#if packImg}
+                    <img
+                        src={packImg}
+                        alt={packTitle}
+                        class="size-16 rounded-xl border border-white/10 object-cover shadow-lg flex-shrink-0"
+                        draggable="false"
+                    />
+                {:else}
+                    <div class="size-16 rounded-xl border border-white/10 bg-white/[0.08] flex-shrink-0"></div>
+                {/if}
+                <div class="min-w-0 flex-grow">
+                    <div class="flex items-center gap-2">
+                        <span class="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                            Pack
+                        </span>
+                        <span class="text-xs text-muted-foreground tabular-nums">
+                            {loading.assets
+                                ? "· Loading..."
+                                : `· ${dataStore.total_records.toLocaleString()} sounds`}
+                        </span>
+                    </div>
+                    <h2 class="truncate text-xl font-bold leading-tight text-foreground">
+                        {packTitle}
+                    </h2>
+                </div>
             </div>
         {/if}
 
@@ -530,7 +686,11 @@
     >
         <div class="flex flex-col pb-4 min-h-full">
             {#if shownSamples.length > 0}
-            <VirtualSampleList samples={shownSamples} viewport={viewportRef}>
+            <VirtualSampleList
+                samples={shownSamples}
+                viewport={viewportRef}
+                onvisiblechange={handleVisibleSamplesChange}
+            >
             {#snippet row(sampleAsset, index)}
                 {@const selected =
                     globalAudio.currentAsset?.uuid == sampleAsset.uuid}
@@ -564,11 +724,19 @@
                         <p class="font-bold text-xl">No matches</p>
                         <p class="text-sm">No sounds match the selected tags.</p>
                     {:else if emptyStateKind === "empty-collection"}
-                        <Library size="48" />
-                        <p class="font-bold text-xl">Empty collection</p>
-                        <p class="text-sm">
-                            Add sounds from Browse using the menu on each row.
-                        </p>
+                        {#if activeCollection?.uuid === DOWNLOADS_UUID}
+                            <Download size="48" />
+                            <p class="font-bold text-xl">No downloaded samples yet</p>
+                            <p class="text-sm">
+                                Click the download button or drag a sample to save it locally.
+                            </p>
+                        {:else}
+                            <Library size="48" />
+                            <p class="font-bold text-xl">Empty collection</p>
+                            <p class="text-sm">
+                                Add sounds from Browse using the menu on each row.
+                            </p>
+                        {/if}
                     {:else if emptyStateKind === "error"}
                         <Ghost size="48" />
                         <p class="font-bold text-xl">Something went wrong :/</p>

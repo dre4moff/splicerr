@@ -17,8 +17,8 @@ try {
         './collections.svelte': 'export const refreshSampleUrl = async () => false',
         './audio.svelte': 'export const globalAudio = { currentAsset: null }',
         './transpose.svelte': 'export const semitonesFor = () => 0',
-        './wav': 'export const decodeAudioFromURL = () => { throw new Error("Unexpected audio decode") }',
-        '$lib/shared/audio-render-worker-client': 'export const renderAudioBufferToWav = () => { throw new Error("Unexpected audio render") }',
+        './wav': 'export const decodeAudioFromURL = () => { throw new Error("Unexpected audio decode") }; export const decodeAudioFromArrayBuffer = () => { throw new Error("Unexpected audio decode") }',
+        '$lib/shared/audio-render-worker-client': 'export const renderAudioBufferToWav = () => { throw new Error("Unexpected audio render") }; export const isAudioRenderWorkerIdle = () => true',
         './stretch-profile.svelte': 'export const stretchProfileFor = () => "auto"; export const renderProfileKey = () => "auto"',
     }
     await build({
@@ -120,19 +120,19 @@ try {
         waits.push(finish)
         signal.addEventListener('abort', () => { active--; reject(new DOMException('Aborted', 'AbortError')) }, { once: true })
     })
-    const controllers = Array.from({ length: 8 }, () => new AbortController())
+    const controllers = Array.from({ length: 12 }, () => new AbortController())
     const waveforms = controllers.map((controller, i) => loadWaveformPath(`waveform-${i}`, controller.signal))
     // Abort a queued download before it consumes a network slot.
-    const cancelled = assert.rejects(waveforms[7], { name: 'AbortError' })
-    controllers[7].abort()
+    const cancelled = assert.rejects(waveforms[11], { name: 'AbortError' })
+    controllers[11].abort()
     await new Promise(resolveTurn => setTimeout(resolveTurn, 0))
     while (waits.length) { waits.shift()(); await new Promise(resolveTurn => setTimeout(resolveTurn, 0)) }
-    await Promise.all([...waveforms.slice(0, 7), cancelled])
-    assert.equal(maxActive, 4, 'Waveform downloads never exceed four concurrent requests')
-    assert.equal(downloads, 7, 'An aborted queued waveform is never downloaded')
+    await Promise.all([...waveforms.slice(0, 11), cancelled])
+    assert.equal(maxActive, 8, 'Waveform downloads never exceed eight concurrent requests')
+    assert.equal(downloads, 11, 'An aborted queued waveform is never downloaded')
     const cached = await loadWaveformPath('waveform-0', new AbortController().signal)
     assert.ok(cached.startsWith('M 0'))
-    assert.equal(downloads, 7, 'Scrolling back reuses the cached waveform')
+    assert.equal(downloads, 11, 'Scrolling back reuses the cached waveform')
     const firstController = new AbortController()
     const firstSubscriber = loadWaveformPath('shared-waveform', firstController.signal)
     const secondSubscriber = loadWaveformPath('shared-waveform', new AbortController().signal)
@@ -140,7 +140,7 @@ try {
     firstController.abort()
     await firstCancelled
     await new Promise(resolveTurn => setTimeout(resolveTurn, 0))
-    assert.equal(downloads, 8, 'Subscribers share one download')
+    assert.equal(downloads, 12, 'Subscribers share one download')
     assert.equal(active, 1, 'Cancelling one subscriber keeps the other download alive')
     waits.shift()()
     assert.ok((await secondSubscriber).startsWith('M 0'))

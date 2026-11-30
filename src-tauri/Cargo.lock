@@ -3932,6 +3932,7 @@ name = "splicerr"
 version = "1.15.6"
 dependencies = [
  "base64 0.22.1",
+ "reqwest",
  "serde",
  "serde_json",
  "tauri",

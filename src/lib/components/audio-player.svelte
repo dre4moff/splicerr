@@ -30,7 +30,7 @@
     } from "$lib/shared/daw-sync.svelte"
     import {
         handleDawSampleDrag,
-        prefetchDawSampleDrag,
+        isDawSampleDownloading,
     } from "$lib/shared/drag.svelte"
 
     import { effectiveSampleBpm, tempoMultiplierFor, setTempoMultiplier, type TempoMultiplier } from "$lib/shared/sample-tempo.svelte"
@@ -129,7 +129,19 @@
             globalAudio.loading = true
             // TODO: Move into list component
         }}
+        oncanplay={() => {
+            globalAudio.loading = false
+        }}
         oncanplaythrough={() => {
+            globalAudio.loading = false
+        }}
+        onplaying={() => {
+            globalAudio.loading = false
+        }}
+        onerror={() => {
+            globalAudio.loading = false
+        }}
+        onemptied={() => {
             globalAudio.loading = false
         }}
     ></audio>
@@ -254,21 +266,15 @@
                 </Tooltip.Root>
             </Tooltip.Provider>
             {#if globalAudio.currentAsset && dawSync.connected && dawSync.bpm}
+                {@const dawDragging = isDawSampleDownloading(
+                    globalAudio.currentAsset,
+                    dawSync.bpm
+                )}
                 <Tooltip.Provider>
                     <Tooltip.Root>
                         <Tooltip.Trigger
                             class="glass-control hidden sm:flex h-9 w-9 items-center justify-center rounded-full text-muted-foreground hover:text-foreground cursor-grab"
                             draggable="true"
-                            onpointerdown={() =>
-                                prefetchDawSampleDrag(
-                                    globalAudio.currentAsset!,
-                                    dawSync.bpm!
-                                )}
-                            onmouseenter={() =>
-                                prefetchDawSampleDrag(
-                                    globalAudio.currentAsset!,
-                                    dawSync.bpm!
-                                )}
                             ondragstart={(event) =>
                                 handleDawSampleDrag(
                                     event,
@@ -276,12 +282,20 @@
                                     dawSync.bpm!
                                 )}
                         >
-                            <FileAudio class="size-4" />
+                            {#if dawDragging}
+                                <LoaderCircle class="size-4 animate-spin" />
+                            {:else}
+                                <FileAudio class="size-4" />
+                            {/if}
                         </Tooltip.Trigger>
                         <Tooltip.Content>
-                            Drag current sample stretched to {Math.round(
-                                dawSync.bpm
-                            )} BPM
+                            {#if dawDragging}
+                                Rendering stretched sample...
+                            {:else}
+                                Drag current sample stretched to {Math.round(
+                                    dawSync.bpm
+                                )} BPM
+                            {/if}
                         </Tooltip.Content>
                     </Tooltip.Root>
                 </Tooltip.Provider>
