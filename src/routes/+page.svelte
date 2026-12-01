@@ -11,6 +11,7 @@
     import Ghost from "lucide-svelte/icons/ghost"
     import Library from "lucide-svelte/icons/library"
     import Shuffle from "lucide-svelte/icons/shuffle"
+    import Pin from "lucide-svelte/icons/pin"
     import Button from "$lib/components/ui/button/button.svelte"
     import ProgressLoading from "$lib/components/progress-loading.svelte"
     import Separator from "$lib/components/ui/separator/separator.svelte"
@@ -44,7 +45,14 @@
         findCollection,
         removeSample,
     } from "$lib/shared/collections.svelte"
-    import { dawSync, isDawTransportActive, toggleDawSyncedPlayback } from "$lib/shared/daw-sync.svelte"
+    import { config, toggleAlwaysOnTop } from "$lib/shared/config.svelte"
+    import { toast } from "$lib/shared/toasts.svelte"
+    import {
+        auditionSampleInBridge,
+        dawSync,
+        isBridgeRoutingActive,
+        toggleDawSyncedPlayback,
+    } from "$lib/shared/daw-sync.svelte"
     import type { PackAsset } from "$lib/splice/types"
 
     // Single source of truth for the active view. The header, list, empty state
@@ -205,12 +213,7 @@
     }
 
     const selectOrPlaySample = (sampleAsset: (typeof shownSamples)[number]) => {
-        if (isDawTransportActive()) {
-            globalAudio.selectSampleAsset(sampleAsset, false)
-            return
-        }
-
-        globalAudio.playSampleAsset(sampleAsset)
+        auditionSampleInBridge(sampleAsset)
     }
 
     async function revealSample(index: number) {
@@ -313,6 +316,28 @@
                     {activeCollection?.name ?? "Collection"}
                 </h2>
             {/if}
+            <Button
+                variant={config.always_on_top ? "default" : "outline"}
+                size="icon"
+                class="flex-shrink-0"
+                aria-pressed={config.always_on_top}
+                title={config.always_on_top
+                    ? "Pinned on top of DAW (click to unpin)"
+                    : "Pin window on top of DAW"}
+                aria-label={config.always_on_top ? "Unpin window" : "Pin window on top"}
+                onclick={async () => {
+                    const pinned = await toggleAlwaysOnTop()
+                    toast({
+                        title: pinned ? "Pinned on top" : "Unpinned",
+                        description: pinned
+                            ? "Splicerr stays above your DAW & other windows"
+                            : "Normal window layering restored",
+                        duration: 1800,
+                    })
+                }}
+            >
+                <Pin size={15} fill={config.always_on_top ? "currentColor" : "none"} />
+            </Button>
         </div>
 
         {#if view.kind === "browse" && queryStore.parent_asset_name}
@@ -538,8 +563,8 @@
                     {sampleAsset}
                     {selected}
                     playing={selected &&
-                        (isDawTransportActive()
-                            ? dawSync.playing && dawSync.playbackEnabled
+                        (isBridgeRoutingActive()
+                            ? dawSync.auditionPlaying
                             : !globalAudio.paused)}
                     collectionUuid={view.kind === "collection"
                         ? view.collection.uuid

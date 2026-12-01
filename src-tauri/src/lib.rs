@@ -1,16 +1,19 @@
 use std::collections::HashMap;
 use std::net::UdpSocket;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use base64::Engine;
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tokio::sync::{oneshot, Notify};
+
+const MAX_BRIDGE_CACHE_BYTES: u64 = 200 * 1024 * 1024;
+const TARGET_BRIDGE_CACHE_BYTES: u64 = 150 * 1024 * 1024;
+const MAX_BRIDGE_AUDIO_BYTES: usize = 32 * 1024 * 1024;
 
 /// The Splice GraphQL endpoint. The hidden bridge webview is parked on this exact
 /// URL so that its in-page `fetch("/graphql")` is same-origin.
@@ -125,7 +128,30 @@ struct DawSamplePacket {
     one_shot: bool,
     duration_ms: f64,
     source_bpm: Option<f64>,
-    rendered_bpm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tempo_sync_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tempo_multiplier: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    semitones: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    one_shot_repeat_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    one_shot_repeat_beats: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audition_playing: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_paused: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    artist: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pack: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transpose_label: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -133,7 +159,68 @@ struct DawSamplePacket {
 struct DawControlPacket {
     source: &'static str,
     version: u8,
-    playback_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bridge_active: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audition_playing: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_paused: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retrigger: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tempo_sync_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tempo_multiplier: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    semitones: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    one_shot_repeat_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    one_shot_repeat_beats: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seek_ratio: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transpose_label: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DawLoadSampleArgs {
+    audio_port: u16,
+    uuid: String,
+    path: String,
+    one_shot: bool,
+    duration_ms: f64,
+    source_bpm: Option<f64>,
+    tempo_sync_enabled: Option<bool>,
+    tempo_multiplier: Option<f64>,
+    semitones: Option<i32>,
+    one_shot_repeat_enabled: Option<bool>,
+    one_shot_repeat_beats: Option<f64>,
+    audition_playing: Option<bool>,
+    user_paused: Option<bool>,
+    title: Option<String>,
+    artist: Option<String>,
+    pack: Option<String>,
+    key_label: Option<String>,
+    transpose_label: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DawControlUpdateArgs {
+    audio_port: u16,
+    bridge_active: Option<bool>,
+    audition_playing: Option<bool>,
+    user_paused: Option<bool>,
+    retrigger: Option<bool>,
+    tempo_sync_enabled: Option<bool>,
+    tempo_multiplier: Option<f64>,
+    semitones: Option<i32>,
+    one_shot_repeat_enabled: Option<bool>,
+    one_shot_repeat_beats: Option<f64>,
+    seek_ratio: Option<f64>,
+    transpose_label: Option<String>,
 }
 
 /// Sends a GraphQL request to Splice by relaying it through the hidden bridge
@@ -249,30 +336,265 @@ fn daw_audio_chunk(
     Ok(())
 }
 
+fn sanitize_cache_key(uuid: &str) -> String {
+    let cleaned: String = uuid
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(96)
+        .collect();
+    if cleaned.is_empty() {
+        "sample".into()
+    } else {
+        cleaned
+    }
+}
+
+fn prune_bridge_cache(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    let mut total_size: u64 = 0;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                let len = meta.len();
+                let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                total_size = total_size.saturating_add(len);
+                files.push((path, len, modified));
+            }
+        }
+    }
+
+    if total_size <= MAX_BRIDGE_CACHE_BYTES {
+        return;
+    }
+
+    files.sort_by_key(|(_, _, modified)| *modified);
+    for (path, len, _) in files {
+        if total_size <= TARGET_BRIDGE_CACHE_BYTES {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total_size = total_size.saturating_sub(len);
+        }
+    }
+}
+
 #[tauri::command]
-fn daw_load_sample(
+fn set_always_on_top(app: tauri::AppHandle, pinned: bool) -> Result<bool, String> {
+    if let Some(window) = app.get_webview_window("main") {
+        window
+            .set_always_on_top(pinned)
+            .map_err(|e| format!("Failed to update always-on-top: {e}"))?;
+    }
+    Ok(pinned)
+}
+
+#[tauri::command]
+fn focus_main_window(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn validate_audio_clipboard_path(target: &Path) -> Result<(), String> {
+    if !target.is_file() {
+        return Err(format!("Audio file not found: {}", target.display()));
+    }
+    let ext = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("wav" | "mp3" | "aif" | "aiff" | "flac") => Ok(()),
+        _ => Err("Only audio files can be copied to the clipboard.".into()),
+    }
+}
+
+#[tauri::command]
+async fn copy_file_to_clipboard(path: String) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let target = PathBuf::from(&path);
+        validate_audio_clipboard_path(&target)?;
+        tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+            let output = Command::new("osascript")
+                .args([
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    "set the clipboard to (POSIX file (item 1 of argv))",
+                    "-e",
+                    "end run",
+                    "--",
+                ])
+                .arg(&target)
+                .output()
+                .map_err(|e| format!("Failed to access macOS clipboard: {e}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(if stderr.is_empty() {
+                    "Failed to copy audio file to clipboard.".into()
+                } else {
+                    stderr
+                });
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let target = PathBuf::from(&path);
+        validate_audio_clipboard_path(&target)?;
+        let script = "Add-Type -AssemblyName System.Windows.Forms; \
+                      $files = New-Object System.Collections.Specialized.StringCollection; \
+                      [void]$files.Add($env:SPLICERR_CLIPBOARD_PATH); \
+                      [System.Windows.Forms.Clipboard]::SetFileDropList($files)";
+        tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+            let output = Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-STA",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    script,
+                ])
+                .env("SPLICERR_CLIPBOARD_PATH", &target)
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("Failed to access Windows clipboard: {e}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                return Err(if stderr.is_empty() {
+                    "Failed to copy audio file to clipboard.".into()
+                } else {
+                    stderr
+                });
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = path;
+        Err("File clipboard copy is currently supported on macOS and Windows.".into())
+    }
+}
+
+#[tauri::command]
+fn get_bridge_audio_file(app: tauri::AppHandle, uuid: String) -> Result<Option<String>, String> {
+    let key = sanitize_cache_key(&uuid);
+    let path = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("Cache dir unavailable: {e}"))?
+        .join("bridge_audio")
+        .join(format!("{key}.mp3"));
+    if path.is_file() {
+        Ok(Some(path.to_string_lossy().into_owned()))
+    } else {
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+async fn write_bridge_audio_file(
     app: tauri::AppHandle,
-    audio_port: u16,
     uuid: String,
-    path: String,
-    one_shot: bool,
-    duration_ms: f64,
-    source_bpm: Option<f64>,
-    rendered_bpm: Option<f64>,
-) -> Result<(), String> {
-    if audio_port == 0 {
-        return Err("DAW audio/control port is not ready".into());
+    bytes: Vec<u8>,
+) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("Empty bridge audio payload".into());
+    }
+    if bytes.len() > MAX_BRIDGE_AUDIO_BYTES {
+        return Err(format!(
+            "Bridge audio payload exceeds {} MiB limit",
+            MAX_BRIDGE_AUDIO_BYTES / (1024 * 1024)
+        ));
+    }
+    let key = sanitize_cache_key(&uuid);
+    let bridge_dir = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("Cache dir unavailable: {e}"))?
+        .join("bridge_audio");
+    let target_path = bridge_dir.join(format!("{key}.mp3"));
+    let target_clone = target_path.clone();
+    let dir_clone = bridge_dir.clone();
+
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        std::fs::create_dir_all(&dir_clone).map_err(|e| format!("mkdir failed: {e}"))?;
+        let stamp = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = target_clone.with_extension(format!("{stamp}.tmp"));
+        std::fs::write(&tmp, &bytes).map_err(|e| format!("write failed: {e}"))?;
+        if let Err(first_err) = std::fs::rename(&tmp, &target_clone) {
+            if target_clone.exists() {
+                let _ = std::fs::remove_file(&target_clone);
+                if let Err(second_err) = std::fs::rename(&tmp, &target_clone) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!("rename failed: {second_err}"));
+                }
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("rename failed: {first_err}"));
+            }
+        }
+        prune_bridge_cache(&dir_clone);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    Ok(target_path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn daw_load_sample(app: tauri::AppHandle, args: DawLoadSampleArgs) -> Result<(), String> {
+    if args.audio_port == 0 {
+        return Err("DAW control port is not ready".into());
     }
 
     let packet = DawSamplePacket {
         source: "splicerr-app",
-        version: 1,
-        uuid,
-        path,
-        one_shot,
-        duration_ms,
-        source_bpm,
-        rendered_bpm,
+        version: 3,
+        uuid: args.uuid,
+        path: args.path,
+        one_shot: args.one_shot,
+        duration_ms: args.duration_ms,
+        source_bpm: args.source_bpm,
+        tempo_sync_enabled: args.tempo_sync_enabled,
+        tempo_multiplier: args.tempo_multiplier,
+        semitones: args.semitones,
+        one_shot_repeat_enabled: args.one_shot_repeat_enabled,
+        one_shot_repeat_beats: args.one_shot_repeat_beats,
+        audition_playing: args.audition_playing,
+        user_paused: args.user_paused,
+        title: args.title,
+        artist: args.artist,
+        pack: args.pack,
+        key_label: args.key_label,
+        transpose_label: args.transpose_label,
     };
     let payload =
         serde_json::to_vec(&packet).map_err(|e| format!("Invalid DAW sample packet: {e}"))?;
@@ -284,25 +606,31 @@ fn daw_load_sample(
 
     state
         .socket
-        .send_to(&datagram, ("127.0.0.1", audio_port))
+        .send_to(&datagram, ("127.0.0.1", args.audio_port))
         .map_err(|e| e.to_string())?;
     Ok(())
 }
 
 #[tauri::command]
-fn daw_set_playback_enabled(
-    app: tauri::AppHandle,
-    audio_port: u16,
-    playback_enabled: bool,
-) -> Result<(), String> {
-    if audio_port == 0 {
-        return Err("DAW audio/control port is not ready".into());
+fn daw_update_control(app: tauri::AppHandle, args: DawControlUpdateArgs) -> Result<(), String> {
+    if args.audio_port == 0 {
+        return Err("DAW control port is not ready".into());
     }
 
     let packet = DawControlPacket {
         source: "splicerr-app",
-        version: 1,
-        playback_enabled,
+        version: 3,
+        bridge_active: args.bridge_active,
+        audition_playing: args.audition_playing,
+        user_paused: args.user_paused,
+        retrigger: args.retrigger,
+        tempo_sync_enabled: args.tempo_sync_enabled,
+        tempo_multiplier: args.tempo_multiplier,
+        semitones: args.semitones,
+        one_shot_repeat_enabled: args.one_shot_repeat_enabled,
+        one_shot_repeat_beats: args.one_shot_repeat_beats,
+        seek_ratio: args.seek_ratio,
+        transpose_label: args.transpose_label,
     };
     let payload =
         serde_json::to_vec(&packet).map_err(|e| format!("Invalid DAW control packet: {e}"))?;
@@ -314,7 +642,7 @@ fn daw_set_playback_enabled(
 
     state
         .socket
-        .send_to(&datagram, ("127.0.0.1", audio_port))
+        .send_to(&datagram, ("127.0.0.1", args.audio_port))
         .map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -427,6 +755,7 @@ fn plugin_install_script(source: &Path, destination_dir: &str) -> String {
         format!("mkdir -p {quoted_destination_dir}"),
         format!("rm -rf {quoted_destination}"),
         format!("ditto {quoted_source} {quoted_destination}"),
+        format!("chmod -R a+rX {quoted_destination}"),
         format!("xattr -cr {quoted_destination}"),
         format!("xattr -r -d com.apple.quarantine {quoted_destination} 2>/dev/null || true"),
         format!("codesign --force --deep --sign - {quoted_destination}"),
@@ -568,6 +897,7 @@ fn install_bridge_plugins(app: tauri::AppHandle) -> Result<String, String> {
         let script = [
             plugin_install_script(&component, SYSTEM_COMPONENTS_DIR),
             plugin_install_script(&vst3, SYSTEM_VST3_DIR),
+            "(killall -9 AudioComponentRegistrar 2>/dev/null || true)".to_string(),
         ]
         .join(" && ");
         let osascript = format!(
@@ -621,6 +951,7 @@ fn uninstall_bridge_plugins() -> Result<String, String> {
         let script = [
             plugin_remove_script(SYSTEM_COMPONENTS_DIR, "Splicerr Bridge.component"),
             plugin_remove_script(SYSTEM_VST3_DIR, "Splicerr Bridge.vst3"),
+            "(killall -9 AudioComponentRegistrar 2>/dev/null || true)".to_string(),
         ]
         .join(" && ");
         let osascript = format!(
@@ -654,11 +985,39 @@ fn start_daw_sync_listener(app: tauri::AppHandle) -> Result<(), String> {
     std::thread::Builder::new()
         .name("splicerr-daw-sync".into())
         .spawn(move || {
-            let mut buf = [0_u8; 2048];
+            let mut buf = [0_u8; 4096];
+            let mut last_open_seq: Option<u64> = None;
+            let mut last_instance_id: Option<u64> = None;
             loop {
                 match socket.recv_from(&mut buf) {
                     Ok((len, _addr)) => {
                         if let Ok(text) = std::str::from_utf8(&buf[..len]) {
+                            if let Ok(val) = serde_json::from_str::<serde_json::Value>(text) {
+                                let inst = val.get("instanceId").and_then(|v| v.as_u64());
+                                if inst.is_some() && inst != last_instance_id {
+                                    last_instance_id = inst;
+                                    last_open_seq = None;
+                                }
+                                if let Some(seq) = val.get("openAppSeq").and_then(|v| v.as_u64()) {
+                                    let is_new = match last_open_seq {
+                                        None => {
+                                            last_open_seq = Some(seq);
+                                            false
+                                        }
+                                        Some(prev) if seq != prev => {
+                                            last_open_seq = Some(seq);
+                                            true
+                                        }
+                                        _ => false,
+                                    };
+                                    if is_new {
+                                        let app_for_main = app.clone();
+                                        let _ = app.run_on_main_thread(move || {
+                                            let _ = focus_main_window(app_for_main);
+                                        });
+                                    }
+                                }
+                            }
                             let _ = app.emit_to("main", "daw-sync", text.to_string());
                         }
                     }
@@ -702,9 +1061,14 @@ pub fn run() {
             splice_graphql,
             splice_response,
             splice_bridge_ready,
+            set_always_on_top,
+            focus_main_window,
+            copy_file_to_clipboard,
+            get_bridge_audio_file,
+            write_bridge_audio_file,
             daw_audio_chunk,
             daw_load_sample,
-            daw_set_playback_enabled,
+            daw_update_control,
             bridge_plugins_installed,
             bridge_install_path,
             bridge_install_paths,

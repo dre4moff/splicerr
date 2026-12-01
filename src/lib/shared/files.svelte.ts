@@ -16,7 +16,7 @@ import {
 } from "$lib/shared/wav"
 import { renderAudioBufferToWav } from "$lib/shared/audio-render-worker-client"
 
-import { effectiveSampleBpm, isOneShotSample, tempoMultiplierFor } from "./sample-tempo.svelte"
+import { originalSampleBpm, isOneShotSample, tempoMultiplierFor } from "./sample-tempo.svelte"
 
 import { stretchProfileFor, renderProfileKey } from "./stretch-profile.svelte"
 
@@ -231,16 +231,20 @@ export async function saveSample(sampleAsset: SampleAsset) {
 export async function saveDawStretchedSampleInfo(
     sampleAsset: SampleAsset,
     dawBpm: number,
-    options: EncodeOptions = {}
+    options: EncodeOptions & { tempoSyncEnabled?: boolean } = {}
 ): Promise<DawStretchedSample> {
     const semitones = semitonesFor(sampleAsset)
-    const sourceBpm = effectiveSampleBpm(sampleAsset)
+    const sourceBpm = originalSampleBpm(sampleAsset)
+    const mult = tempoMultiplierFor(sampleAsset)
     const oneShot = isOneShotSample(sampleAsset)
-    const tempoRatio =
-        !oneShot && sourceBpm && sourceBpm > 0 && dawBpm > 0
-            ? Number(dawBpm.toFixed(2)) / sourceBpm
-            : tempoMultiplierFor(sampleAsset)
-    const suffix = `${transposeSuffix(semitones)}_daw_${renderProfileKey(sampleAsset)}_${dawBpm.toFixed(2)}bpm_${tempoMultiplierFor(sampleAsset)}x_${config.cut_mp3_delay ? "cut" : "raw"}`
+    const syncBpm = options.tempoSyncEnabled !== false && dawBpm > 0
+    const tempoRatio = oneShot
+        ? 1
+        : syncBpm && sourceBpm > 0
+          ? Math.max(0.25, Math.min(4, (Number(dawBpm.toFixed(2)) / sourceBpm) * mult))
+          : mult
+    const bpmTag = syncBpm && sourceBpm > 0 ? `${dawBpm.toFixed(2)}bpm` : "orig"
+    const suffix = `${transposeSuffix(semitones)}_daw_${renderProfileKey(sampleAsset)}_${bpmTag}_${mult}x_${config.cut_mp3_delay ? "cut" : "raw"}`
     const absolutePath = await absoluteSamplePath(sampleAsset, suffix)
 
     if (!absolutePath) {
@@ -287,9 +291,10 @@ export async function saveDawStretchedSampleInfo(
 
 export async function saveDawStretchedSample(
     sampleAsset: SampleAsset,
-    dawBpm: number
+    dawBpm: number,
+    options: EncodeOptions & { tempoSyncEnabled?: boolean } = {}
 ) {
-    return (await saveDawStretchedSampleInfo(sampleAsset, dawBpm)).path
+    return (await saveDawStretchedSampleInfo(sampleAsset, dawBpm, options)).path
 }
 
 export async function absolutePackImagePath(sampleAsset: SampleAsset) {

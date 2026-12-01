@@ -33,12 +33,18 @@ target_sources(SplicerrBridge
         Source/PluginProcessor.cpp
 )
 
+target_include_directories(SplicerrBridge
+    SYSTEM PRIVATE
+        ThirdParty
+)
+
 target_compile_features(SplicerrBridge PRIVATE cxx_std_17)
 
 target_compile_definitions(SplicerrBridge
     PUBLIC
         JUCE_WEB_BROWSER=0
         JUCE_USE_CURL=0
+        JUCE_USE_MP3AUDIOFORMAT=1
         JUCE_VST3_CAN_REPLACE_VST2=0
 )
 

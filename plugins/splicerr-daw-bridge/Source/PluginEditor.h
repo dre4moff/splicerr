@@ -1,10 +1,9 @@
 #pragma once
 
-#include <juce_audio_processors/juce_audio_processors.h>
 #include "PluginProcessor.h"
 
-class SplicerrBridgeAudioProcessorEditor final : public juce::AudioProcessorEditor,
-                                                 private juce::Timer
+class SplicerrBridgeAudioProcessorEditor : public juce::AudioProcessorEditor,
+                                          private juce::Timer
 {
 public:
     explicit SplicerrBridgeAudioProcessorEditor(SplicerrBridgeAudioProcessor&);
@@ -14,15 +13,22 @@ public:
     void resized() override;
 
 private:
-    void timerCallback() override;
-    void updateLabels();
+    class MatteButtonLookAndFeel : public juce::LookAndFeel_V4
+    {
+    public:
+        void drawButtonBackground(juce::Graphics&, juce::Button&, const juce::Colour&,
+                                  bool shouldDrawButtonAsHighlighted,
+                                  bool shouldDrawButtonAsDown) override;
+        juce::Font getTextButtonFont(juce::TextButton&, int buttonHeight) override;
+    };
 
-    SplicerrBridgeAudioProcessor& audioProcessor;
-    juce::Label titleLabel;
-    juce::Label statusLabel;
-    juce::Label tempoLabel;
-    juce::Label audioLabel;
-    juce::Label hintLabel;
+    void timerCallback() override;
+
+    SplicerrBridgeAudioProcessor& bridgeProcessor;
+    MatteButtonLookAndFeel buttonLaf;
+    juce::TextButton openAppButton { "Open Splicerr" };
+    SplicerrBridgeAudioProcessor::UiSnapshot ui;
+    float animPhase = 0.0f;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(SplicerrBridgeAudioProcessorEditor)
 };

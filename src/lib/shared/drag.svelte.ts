@@ -114,8 +114,8 @@ const dragCache = new Map<string, DragData>()
 const inFlight = new Map<string, Promise<DragData | null>>()
 
 const cacheKey = (s: SampleAsset) => `${s.uuid}:${semitonesFor(s)}:${renderProfileKey(s)}`
-const dawCacheKey = (s: SampleAsset, bpm: number) =>
-    `${cacheKey(s)}:daw-grid-v3:${bpm.toFixed(2)}:${tempoMultiplierFor(s)}:${config.cut_mp3_delay}`
+const dawCacheKey = (s: SampleAsset, bpm: number, tempoSyncEnabled = true) =>
+    `${cacheKey(s)}:daw-grid-v4:${tempoSyncEnabled ? bpm.toFixed(2) : "orig"}:${tempoMultiplierFor(s)}:${config.cut_mp3_delay}`
 
 async function dragIconForSample(sampleAsset: SampleAsset) {
     const pack = sampleAsset.parents.items[0] as PackAsset
@@ -162,9 +162,10 @@ export function prefetchSampleDrag(sampleAsset: SampleAsset): Promise<DragData |
 
 export function prefetchDawSampleDrag(
     sampleAsset: SampleAsset,
-    dawBpm: number
+    dawBpm: number,
+    tempoSyncEnabled = true
 ): Promise<DragData | null> {
-    const key = dawCacheKey(sampleAsset, dawBpm)
+    const key = dawCacheKey(sampleAsset, dawBpm, tempoSyncEnabled)
     const cached = dragCache.get(key)
     if (cached) return Promise.resolve(cached)
     const existing = inFlight.get(key)
@@ -173,7 +174,7 @@ export function prefetchDawSampleDrag(
     const p = (async () => {
         beginSampleOperation(sampleAsset.uuid)
         try {
-            const path = await saveDawStretchedSample(sampleAsset, dawBpm)
+            const path = await saveDawStretchedSample(sampleAsset, dawBpm, { tempoSyncEnabled })
             const iconPath = await dragIconForSample(sampleAsset)
             const data = { path, iconPath }
             dragCache.set(key, data)
@@ -211,10 +212,11 @@ export function handleSampleDrag(event: DragEvent, sampleAsset: SampleAsset) {
 export function handleDawSampleDrag(
     event: DragEvent,
     sampleAsset: SampleAsset,
-    dawBpm: number
+    dawBpm: number,
+    tempoSyncEnabled = true
 ) {
     event.preventDefault()
-    const data = dragCache.get(dawCacheKey(sampleAsset, dawBpm))
+    const data = dragCache.get(dawCacheKey(sampleAsset, dawBpm, tempoSyncEnabled))
     if (data) {
         startDrag({ item: [data.path], icon: data.iconPath })
     } else {
@@ -223,6 +225,6 @@ export function handleDawSampleDrag(
             sampleAsset.name,
             "— drag again once ready"
         )
-        prefetchDawSampleDrag(sampleAsset, dawBpm)
+        prefetchDawSampleDrag(sampleAsset, dawBpm, tempoSyncEnabled)
     }
 }

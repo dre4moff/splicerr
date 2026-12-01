@@ -1,6 +1,9 @@
 <script lang="ts">
+    import { invoke } from "@tauri-apps/api/core"
     import { cn } from "$lib/utils"
     import Button from "$lib/components/ui/button/button.svelte"
+    import * as Popover from "$lib/components/ui/popover/index.js"
+    import { Switch } from "$lib/components/ui/switch/index.js"
     import Play from "lucide-svelte/icons/play"
     import Pause from "lucide-svelte/icons/pause"
     import SkipForward from "lucide-svelte/icons/skip-forward"
@@ -13,6 +16,8 @@
     import PackPreview from "$lib/components/pack-preview.svelte"
     import * as Tooltip from "$lib/components/ui/tooltip"
     import { dataStore, toggleSearchTag, searchTagCount } from "$lib/shared/store.svelte"
+    import { settingsDialog } from "$lib/shared/config.svelte"
+    import { saveDawStretchedSample, saveSample } from "$lib/shared/files.svelte"
     import TagBadge from "$lib/components/tag-badge.svelte"
     import { assetIcons } from "$lib/shared/icons.svelte"
     import CircleX from "lucide-svelte/icons/circle-x"
@@ -20,38 +25,81 @@
     import Volume1 from "lucide-svelte/icons/volume-1"
     import Volume2 from "lucide-svelte/icons/volume-2"
     import Cable from "lucide-svelte/icons/cable"
+    import Copy from "lucide-svelte/icons/copy"
+    import Check from "lucide-svelte/icons/check"
     import FileAudio from "lucide-svelte/icons/file-audio"
     import TransposeDialog from "$lib/components/transpose-dialog.svelte"
     import {
+        ONE_SHOT_BAR_RATES,
+        ONE_SHOT_NOTE_RATES,
         dawSync,
-        isDawTransportActive,
-        toggleDawSyncedPlayback,
+        formatOneShotRateShort,
+        isBridgeRoutingActive,
+        isSampleModified,
         notifyDawTempoChanged,
+        seekDawSampleRatio,
+        setDawOneShotRepeatBeats,
+        setDawOneShotRepeatEnabled,
+        toggleBridgeActive,
+        toggleDawSyncedPlayback,
     } from "$lib/shared/daw-sync.svelte"
     import {
         handleDawSampleDrag,
         prefetchDawSampleDrag,
     } from "$lib/shared/drag.svelte"
-
-    import { effectiveSampleBpm, tempoMultiplierFor, setTempoMultiplier, type TempoMultiplier } from "$lib/shared/sample-tempo.svelte"
+    import {
+        isOneShotSample,
+        originalSampleBpm,
+        setTempoMultiplier,
+        tempoMultiplierFor,
+        type TempoMultiplier,
+    } from "$lib/shared/sample-tempo.svelte"
+    import { toast } from "$lib/shared/toasts.svelte"
 
     const tempoOptions: { value: TempoMultiplier; label: string }[] = [
         { value: 0.5, label: "½" },
         { value: 1, label: "1×" },
         { value: 2, label: "2×" },
     ]
+
+    let bridgeMenuOpen = $state(false)
+    let copying = $state(false)
+    let copiedRecently = $state(false)
+    let copyTimer: number | null = null
+    const pasteShortcut =
+        typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)
+            ? "⌘V"
+            : "Ctrl+V"
+
+    const current = $derived(globalAudio.currentAsset)
+    const bridgeActive = $derived(isBridgeRoutingActive())
+    const modified = $derived(isSampleModified(current))
+    const oneShot = $derived(isOneShotSample(current))
+
     $effect(() => {
         const multiplier = tempoMultiplierFor(globalAudio.currentAsset)
-        if (!dawSync.connected && globalAudio.ref) {
+        if (!bridgeActive && globalAudio.ref) {
             globalAudio.ref.preservesPitch = true
             globalAudio.ref.playbackRate = multiplier
+        }
+    })
+
+    $effect(() => {
+        if (!dawSync.connected) {
+            bridgeMenuOpen = false
+        }
+    })
+
+    $effect(() => {
+        return () => {
+            if (copyTimer !== null) clearTimeout(copyTimer)
         }
     })
 
     function changeTempo(multiplier: TempoMultiplier) {
         if (!globalAudio.currentAsset) return
         setTempoMultiplier(globalAudio.currentAsset, multiplier)
-        if (dawSync.connected) notifyDawTempoChanged()
+        if (bridgeActive) notifyDawTempoChanged()
     }
 
     let {
@@ -69,40 +117,116 @@
         onopenpack?: (pack: PackAsset) => void
     } = $props()
 
-    const currentPack = $derived(globalAudio.currentAsset?.parents.items[0])
-    const currentName = $derived(globalAudio.currentAsset?.name.split("/").slice(-1)[0])
+    const currentPack = $derived(current?.parents.items[0])
+    const currentName = $derived(current?.name.split("/").slice(-1)[0])
     const dawStatusLabel = $derived(
         !dawSync.connected
             ? "DAW off"
-            : dawSync.waitingForBar
-              ? `Bar ${dawSync.nextPhraseBarNumber}`
+            : !dawSync.bridgeActive
+              ? "Bridge off"
               : `${Math.round(dawSync.bpm ?? 0)} BPM`
     )
     const dawStatusTitle = $derived(
         !dawSync.connected
-            ? "Splicerr Bridge not connected"
-            : dawSync.waitingForBar
-              ? `Waiting for 4-bar phrase at bar ${dawSync.nextPhraseBarNumber}`
-              : `Connected: ${dawSync.bpm?.toFixed(2) ?? "--"} BPM, bar ${dawSync.barNumber}`
+            ? dawSync.pluginInstalled
+                ? "Add Splicerr Bridge (AU/VST3) on a track in any DAW to sync"
+                : "Install Splicerr Bridge plugin in Settings"
+            : bridgeActive
+              ? `DAW Bridge synced (${dawSync.bpm?.toFixed(1) ?? "--"} BPM · Bar ${dawSync.barNumber}) — click for options`
+              : "DAW Bridge paused — click to re-enable sync"
     )
+    const tempoSubtitle = $derived.by(() => {
+        if (!current) return ""
+        if (bridgeActive && oneShot) {
+            return dawSync.oneShotRepeatEnabled
+                ? `Repeat ${formatOneShotRateShort(dawSync.oneShotRepeatBeats)}`
+                : "One-shot"
+        }
+        const srcBpm = originalSampleBpm(current)
+        if (bridgeActive && dawSync.bpm && dawSync.bpm > 0 && srcBpm > 0) {
+            return `${Math.round(dawSync.bpm * tempoMultiplierFor(current))} BPM`
+        }
+        if (srcBpm > 0) {
+            return `${Math.round(srcBpm * tempoMultiplierFor(current))} BPM`
+        }
+        return ""
+    })
     const progressCurrentTime = $derived(
-        isDawTransportActive() ? dawSync.visualCurrentTime : globalAudio.currentTime
+        bridgeActive ? dawSync.visualCurrentTime : globalAudio.currentTime
     )
     const progressDuration = $derived(
-        isDawTransportActive()
-            ? dawSync.visualDuration || 0
-            : globalAudio.duration || 0
+        bridgeActive ? dawSync.visualDuration || 0 : globalAudio.duration || 0
     )
     const progressRatio = $derived(
-        progressDuration > 0 ? progressCurrentTime / progressDuration : 0
+        progressDuration > 0 ? Math.min(1, Math.max(0, progressCurrentTime / progressDuration)) : 0
     )
     const playbackPaused = $derived(
-        isDawTransportActive() ? !dawSync.playbackEnabled : globalAudio.paused
+        bridgeActive ? !dawSync.auditionPlaying : globalAudio.paused
+    )
+    const isBusy = $derived(
+        (bridgeActive && dawSync.loadingSample) || globalAudio.loading || loading.samplesCount > 0
     )
 
     function handleProgressInput(event: Event) {
-        if (isDawTransportActive()) return
-        globalAudio.currentTime = Number((event.currentTarget as HTMLInputElement).value)
+        const value = Number((event.currentTarget as HTMLInputElement).value)
+        if (bridgeActive) {
+            if (progressDuration > 0 && current) {
+                seekDawSampleRatio(current, value / progressDuration)
+            }
+            return
+        }
+        if (!globalAudio.ref) return
+        globalAudio.ref.currentTime = value
+        globalAudio.currentTime = value
+    }
+
+    function handleDisconnectedBridgeClick() {
+        if (!dawSync.pluginInstalled) {
+            settingsDialog.open = true
+            return
+        }
+        toast({
+            title: "Add Splicerr Bridge in your DAW",
+            description: "Load Splicerr Bridge (AU / VST3) on a track in any DAW to sync automatically.",
+            duration: 3200,
+            onClick: () => {
+                settingsDialog.open = true
+            },
+        })
+    }
+
+    async function handleCopySample() {
+        if (!current || copying) return
+        copying = true
+        try {
+            const useModified = modified
+            const targetBpm = bridgeActive && dawSync.bpm && dawSync.bpm > 0 ? dawSync.bpm : 0
+            const path = useModified
+                ? await saveDawStretchedSample(current, targetBpm, {
+                      tempoSyncEnabled: bridgeActive,
+                  })
+                : await saveSample(current)
+            await invoke("copy_file_to_clipboard", { path })
+            copiedRecently = true
+            if (copyTimer !== null) clearTimeout(copyTimer)
+            copyTimer = window.setTimeout(() => {
+                copiedRecently = false
+            }, 1800)
+            toast({
+                title: useModified ? "Copied modified WAV" : "Copied WAV",
+                description: `Press ${pasteShortcut} in your DAW to paste directly onto a track`,
+                duration: 2200,
+            })
+        } catch (err) {
+            toast({
+                title: "Copy failed",
+                description: String(err),
+                variant: "error",
+                duration: 2800,
+            })
+        } finally {
+            copying = false
+        }
     }
 </script>
 
@@ -120,14 +244,13 @@
         bind:duration={globalAudio.duration}
         bind:volume={globalAudio.volume}
         onloadedmetadata={() => {
-            if (!dawSync.connected) {
+            if (!bridgeActive && globalAudio.ref) {
                 globalAudio.ref.preservesPitch = true
                 globalAudio.ref.playbackRate = tempoMultiplierFor(globalAudio.currentAsset)
             }
         }}
         onloadstart={() => {
             globalAudio.loading = true
-            // TODO: Move into list component
         }}
         oncanplaythrough={() => {
             globalAudio.loading = false
@@ -138,12 +261,14 @@
         type="range"
         class="slider-nothumb h-1.5"
         min={0}
-        max={progressDuration}
+        max={progressDuration || 1}
         step="any"
         value={progressCurrentTime}
         oninput={handleProgressInput}
         onclick={() => {
-            if (!isDawTransportActive()) globalAudio.ref.play()
+            if (!bridgeActive && globalAudio.ref?.src) {
+                void globalAudio.ref.play().catch(() => {})
+            }
         }}
     />
     <div class="flex min-h-0 flex-1 items-center justify-between py-2.5 px-5 gap-5">
@@ -153,16 +278,16 @@
                 size="icon-lg"
                 class="rounded-full"
                 onclick={onprev}
-                disabled={!globalAudio.currentAsset}><SkipBack /></Button
+                disabled={!current}><SkipBack /></Button
             >
             <Button
                 variant="ghost"
                 size="icon-lg"
                 class="rounded-full bg-white/[0.12] hover:bg-white/[0.18]"
                 onclick={() => toggleDawSyncedPlayback()}
-                disabled={!globalAudio.currentAsset}
+                disabled={!current}
             >
-                {#if globalAudio.loading || loading.samplesCount}
+                {#if isBusy}
                     <LoaderCircle class="animate-spin" />
                 {:else if playbackPaused}
                     <Play />
@@ -175,18 +300,15 @@
                 size="icon-lg"
                 class="rounded-full"
                 onclick={onnext}
-                disabled={!globalAudio.currentAsset}><SkipForward /></Button
+                disabled={!current}><SkipForward /></Button
             >
         </div>
-        {#if globalAudio.currentAsset}
+        {#if current}
             <div class="flex gap-4 items-center shrink min-w-0">
                 <PackPreview side="top" pack={currentPack} {onopenpack} />
                 <div class="text-muted-foreground">
-                    {#if globalAudio.currentAsset.asset_category_slug in assetIcons}
-                        {@const Icon =
-                            assetIcons[
-                                globalAudio.currentAsset.asset_category_slug
-                            ]}
+                    {#if current.asset_category_slug in assetIcons}
+                        {@const Icon = assetIcons[current.asset_category_slug]}
                         <Icon class="group-hover:hidden" />
                     {:else}
                         <CircleX class="group-hover:hidden" />
@@ -211,10 +333,8 @@
                         <div
                             class="flex gap-1 text-xs overflow-clip text-nowrap pr-2 pt-1"
                         >
-                            {#each globalAudio.currentAsset.tags as tag}
-                                {@const active = dataStore.tags.includes(
-                                    tag.uuid
-                                )}
+                            {#each current.tags as tag}
+                                {@const active = dataStore.tags.includes(tag.uuid)}
                                 <TagBadge
                                     label={tag.label}
                                     variant="ghost"
@@ -233,100 +353,246 @@
             </div>
         {/if}
         <div class="flex items-center gap-2">
-            <Tooltip.Provider>
-                <Tooltip.Root>
-                    <Tooltip.Trigger
+            {#if dawSync.connected}
+                <Popover.Root bind:open={bridgeMenuOpen}>
+                    <Popover.Trigger
                         class={cn(
-                            "hidden sm:flex h-9 items-center gap-1.5 rounded-md px-2 text-xs font-medium tabular-nums",
-                            dawSync.connected
-                                ? dawSync.waitingForBar
-                                  ? "glass-pill text-foreground"
-                                  : "glass-pill text-foreground"
-                                : "text-muted-foreground"
+                            "hidden sm:flex h-9 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium tabular-nums transition-colors",
+                            bridgeActive
+                                ? "glass-pill text-foreground"
+                                : "text-muted-foreground hover:text-foreground"
                         )}
+                        title={dawStatusTitle}
                     >
+                        <span
+                            class={cn(
+                                "size-1.5 rounded-full transition-colors",
+                                bridgeActive ? "bg-emerald-400" : "bg-muted-foreground/45"
+                            )}
+                        ></span>
                         <Cable class="size-4" />
                         <span>{dawStatusLabel}</span>
-                    </Tooltip.Trigger>
-                    <Tooltip.Content>
-                        {dawStatusTitle}
-                    </Tooltip.Content>
-                </Tooltip.Root>
-            </Tooltip.Provider>
-            {#if globalAudio.currentAsset && dawSync.connected && dawSync.bpm}
+                    </Popover.Trigger>
+                    <Popover.Content side="top" align="center" class="w-64 p-4">
+                        <div class="flex items-center justify-between gap-2">
+                            <div class="min-w-0">
+                                <div class="truncate text-sm font-semibold text-foreground">
+                                    DAW Bridge
+                                </div>
+                                <div class="text-[11px] text-muted-foreground tabular-nums">
+                                    {dawSync.bpm ? `${Math.round(dawSync.bpm)} BPM` : "-- BPM"} · {dawSync.timeSignatureNumerator}/{dawSync.timeSignatureDenominator} · Bar {dawSync.barNumber}
+                                </div>
+                            </div>
+                            <Switch
+                                checked={dawSync.bridgeActive}
+                                onCheckedChange={() => {
+                                    const nowActive = toggleBridgeActive()
+                                    toast({
+                                        title: nowActive ? "DAW Bridge synced" : "DAW Bridge off",
+                                        description: nowActive
+                                            ? "Synced to your DAW tempo & transport"
+                                            : "Playing locally at original BPM",
+                                        duration: 1800,
+                                    })
+                                }}
+                            />
+                        </div>
+
+                        <p class="mt-2 text-[11px] leading-relaxed text-muted-foreground">
+                            {bridgeActive
+                                ? "Audio & tempo automatically synced with your DAW."
+                                : "Paused — auditioning on local speakers at original BPM."}
+                        </p>
+
+                        {#if current && oneShot && bridgeActive}
+                            <div class="mt-3 space-y-2 border-t border-border pt-3">
+                                <div class="flex items-center justify-between gap-2">
+                                    <span class="text-xs font-medium text-foreground">
+                                        One-Shot Repeat
+                                    </span>
+                                    <Switch
+                                        checked={dawSync.oneShotRepeatEnabled}
+                                        onCheckedChange={(v) => setDawOneShotRepeatEnabled(v)}
+                                    />
+                                </div>
+
+                                <div
+                                    class={cn(
+                                        "space-y-1.5",
+                                        !dawSync.oneShotRepeatEnabled && "opacity-45"
+                                    )}
+                                >
+                                    <div class="grid grid-cols-4 gap-1">
+                                        {#each ONE_SHOT_NOTE_RATES as rate}
+                                            {@const active =
+                                                dawSync.oneShotRepeatEnabled &&
+                                                Math.abs(dawSync.oneShotRepeatBeats - rate.beats) <
+                                                    0.02}
+                                            <button
+                                                type="button"
+                                                class={cn(
+                                                    "h-7 rounded-md text-xs font-medium tabular-nums transition-colors",
+                                                    active
+                                                        ? "bg-primary text-primary-foreground"
+                                                        : "bg-secondary text-muted-foreground hover:text-foreground"
+                                                )}
+                                                onclick={() => setDawOneShotRepeatBeats(rate.beats)}
+                                            >
+                                                {rate.label}
+                                            </button>
+                                        {/each}
+                                    </div>
+                                    <div class="grid grid-cols-3 gap-1">
+                                        {#each ONE_SHOT_BAR_RATES as rate}
+                                            {@const active =
+                                                dawSync.oneShotRepeatEnabled &&
+                                                Math.abs(dawSync.oneShotRepeatBeats - rate.beats) <
+                                                    0.02}
+                                            <button
+                                                type="button"
+                                                class={cn(
+                                                    "h-7 rounded-md text-xs font-medium tabular-nums transition-colors",
+                                                    active
+                                                        ? "bg-primary text-primary-foreground"
+                                                        : "bg-secondary text-muted-foreground hover:text-foreground"
+                                                )}
+                                                onclick={() => setDawOneShotRepeatBeats(rate.beats)}
+                                            >
+                                                {rate.label}
+                                            </button>
+                                        {/each}
+                                    </div>
+                                </div>
+                            </div>
+                        {/if}
+
+                        {#if current}
+                            <div class="mt-3 border-t border-border pt-3">
+                                <Button
+                                    variant="outline"
+                                    size="sm"
+                                    class="w-full gap-1.5 text-xs"
+                                    disabled={copying}
+                                    onclick={() => void handleCopySample()}
+                                >
+                                    {#if copying}
+                                        <LoaderCircle class="size-3.5 animate-spin" />
+                                    {:else if copiedRecently}
+                                        <Check class="size-3.5" />
+                                    {:else}
+                                        <Copy class="size-3.5" />
+                                    {/if}
+                                    <span>
+                                        {copiedRecently
+                                            ? "Copied to Clipboard"
+                                            : modified
+                                              ? `Copy Modified WAV (${pasteShortcut})`
+                                              : `Copy WAV (${pasteShortcut})`}
+                                    </span>
+                                </Button>
+                            </div>
+                        {/if}
+                    </Popover.Content>
+                </Popover.Root>
+            {:else}
+                <button
+                    type="button"
+                    class="hidden sm:flex h-9 items-center gap-1.5 rounded-md px-2 text-xs font-medium tabular-nums text-muted-foreground hover:text-foreground transition-colors"
+                    title={dawStatusTitle}
+                    onclick={handleDisconnectedBridgeClick}
+                >
+                    <Cable class="size-4" />
+                    <span>{dawStatusLabel}</span>
+                </button>
+            {/if}
+
+            {#if current && bridgeActive && dawSync.bpm}
                 <Tooltip.Provider>
                     <Tooltip.Root>
                         <Tooltip.Trigger
                             class="glass-control hidden sm:flex h-9 w-9 items-center justify-center rounded-full text-muted-foreground hover:text-foreground cursor-grab"
                             draggable="true"
                             onpointerdown={() =>
-                                prefetchDawSampleDrag(
-                                    globalAudio.currentAsset!,
-                                    dawSync.bpm!
-                                )}
+                                prefetchDawSampleDrag(current, dawSync.bpm!, true)}
                             onmouseenter={() =>
-                                prefetchDawSampleDrag(
-                                    globalAudio.currentAsset!,
-                                    dawSync.bpm!
-                                )}
+                                prefetchDawSampleDrag(current, dawSync.bpm!, true)}
                             ondragstart={(event) =>
-                                handleDawSampleDrag(
-                                    event,
-                                    globalAudio.currentAsset!,
-                                    dawSync.bpm!
-                                )}
+                                handleDawSampleDrag(event, current, dawSync.bpm!, true)}
                         >
                             <FileAudio class="size-4" />
                         </Tooltip.Trigger>
                         <Tooltip.Content>
-                            Drag current sample stretched to {Math.round(
-                                dawSync.bpm
-                            )} BPM
+                            Drag current sample stretched to {Math.round(dawSync.bpm)} BPM
                         </Tooltip.Content>
                     </Tooltip.Root>
                 </Tooltip.Provider>
             {/if}
-            {#if globalAudio.currentAsset}
+
+            {#if current}
                 <div class="flex shrink-0 flex-col items-center gap-0.5">
-                    <div class="glass-pill flex rounded-full" role="group" aria-label="Sample playback speed">
+                    <div
+                        class="glass-pill flex rounded-full"
+                        role="group"
+                        aria-label="Sample playback speed"
+                    >
                         {#each tempoOptions as option}
                             <button
-                                class={cn("rounded-full px-2 py-1 text-xs", tempoMultiplierFor(globalAudio.currentAsset) === option.value ? "bg-white/20 text-foreground" : "text-muted-foreground")}
-                                aria-pressed={tempoMultiplierFor(globalAudio.currentAsset) === option.value}
-                                title={option.value === 0.5 ? "Half speed" : option.value === 2 ? "Double speed" : "Normal speed"}
-                                onclick={() => changeTempo(option.value)}
-                            >{option.label}</button>
+                                class={cn(
+                                    "rounded-full px-2 py-1 text-xs",
+                                    tempoMultiplierFor(current) === option.value
+                                        ? "bg-white/20 text-foreground"
+                                        : "text-muted-foreground"
+                                )}
+                                aria-pressed={tempoMultiplierFor(current) === option.value}
+                                title={option.value === 0.5
+                                    ? "Half speed"
+                                    : option.value === 2
+                                      ? "Double speed"
+                                      : "Normal speed"}
+                                onclick={() => changeTempo(option.value)}>{option.label}</button
+                            >
                         {/each}
                     </div>
-                    {#if effectiveSampleBpm(globalAudio.currentAsset) > 0}
-                        <span class="text-[10px] text-muted-foreground tabular-nums">{dawSync.connected ? "Source " : ""}{(dawSync.connected ? effectiveSampleBpm(globalAudio.currentAsset) : (globalAudio.currentAsset.bpm ?? 0) * tempoMultiplierFor(globalAudio.currentAsset)).toFixed(1)} BPM</span>
+                    {#if tempoSubtitle}
+                        <span class="text-[10px] text-muted-foreground tabular-nums">
+                            {tempoSubtitle}
+                        </span>
                     {/if}
                 </div>
             {/if}
+
             <TransposeDialog />
-            <Button
-                variant="ghost"
-                size="icon-lg"
-                class="shrink-0 rounded-full"
-                onclick={() => globalAudio.toggleMute()}
+
+            <div
+                class={cn("flex items-center gap-2 transition-opacity", bridgeActive && "opacity-35")}
+                title={bridgeActive ? "Volume controlled by your DAW track" : undefined}
             >
-                {#if globalAudio.volume == 0}
-                    <VolumeX />
-                {:else if globalAudio.volume < 0.5}
-                    <Volume1 />
-                {:else}
-                    <Volume2 />
-                {/if}
-            </Button>
-            <input
-                style="--progress: {globalAudio.volume * 100}%"
-                type="range"
-                class="slider-nothumb h-1.5 rounded-full"
-                min={0}
-                max={1}
-                step="any"
-                bind:value={globalAudio.volume}
-            />
+                <Button
+                    variant="ghost"
+                    size="icon-lg"
+                    class="shrink-0 rounded-full disabled:pointer-events-none"
+                    disabled={bridgeActive}
+                    onclick={() => globalAudio.toggleMute()}
+                >
+                    {#if globalAudio.volume == 0}
+                        <VolumeX />
+                    {:else if globalAudio.volume < 0.5}
+                        <Volume1 />
+                    {:else}
+                        <Volume2 />
+                    {/if}
+                </Button>
+                <input
+                    style="--progress: {globalAudio.volume * 100}%"
+                    type="range"
+                    class="slider-nothumb h-1.5 rounded-full disabled:pointer-events-none"
+                    min={0}
+                    max={1}
+                    step="any"
+                    disabled={bridgeActive}
+                    bind:value={globalAudio.volume}
+                />
+            </div>
         </div>
     </div>
 </div>

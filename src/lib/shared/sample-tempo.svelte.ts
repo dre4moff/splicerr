@@ -2,20 +2,26 @@ import type { SampleAsset } from "$lib/splice/types"
 
 export type TempoMultiplier = 0.5 | 1 | 2
 
-// Keep each sample's speed while browsing, without changing its metadata.
-const multipliers = $state<Record<string, TempoMultiplier>>({})
+const state = $state({
+    multiplier: 1 as TempoMultiplier,
+})
 
-export function tempoMultiplierFor(asset: SampleAsset | null): TempoMultiplier {
-    return asset ? multipliers[asset.uuid] ?? 1 : 1
+export function originalSampleBpm(asset: SampleAsset | null): number {
+    const bpm = asset?.bpm
+    return bpm && Number.isFinite(bpm) && bpm > 0 ? bpm : 0
 }
 
-export function setTempoMultiplier(asset: SampleAsset, multiplier: TempoMultiplier) {
-    multipliers[asset.uuid] = multiplier
+export function tempoMultiplierFor(_asset?: SampleAsset | null): TempoMultiplier {
+    return state.multiplier
+}
+
+export function setTempoMultiplier(_asset: SampleAsset | null, multiplier: TempoMultiplier) {
+    state.multiplier = multiplier === 0.5 || multiplier === 2 ? multiplier : 1
 }
 
 export function effectiveSampleBpm(asset: SampleAsset | null) {
-    // hostBpm / effectiveBpm = hostBpm / sourceBpm * playbackSpeed.
-    return asset?.bpm ? asset.bpm / tempoMultiplierFor(asset) : 0
+    const bpm = originalSampleBpm(asset)
+    return bpm > 0 ? bpm * state.multiplier : 0
 }
 
 export function isOneShotSample(asset: SampleAsset | null) {

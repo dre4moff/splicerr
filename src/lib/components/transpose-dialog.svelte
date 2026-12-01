@@ -13,7 +13,7 @@
     import { clearTransposedCache } from "$lib/shared/store.svelte"
     import { globalAudio } from "$lib/shared/audio.svelte"
     import {
-        dawSync,
+        isBridgeRoutingActive,
         notifyDawTransposeChanged,
     } from "$lib/shared/daw-sync.svelte"
 
@@ -39,14 +39,13 @@
               : `${t.semitones > 0 ? "+" : ""}${t.semitones}`
     )
 
-    // Persist + re-render the currently playing preview.
+    // Persist + re-render or live-shift the currently playing preview.
     function apply() {
         saveConfig()
         clearTransposedCache()
-        if (dawSync.connected) {
+        if (isBridgeRoutingActive()) {
             notifyDawTransposeChanged()
-        }
-        if (!dawSync.connected || !dawSync.playing) {
+        } else {
             globalAudio.reloadCurrent()
         }
     }
@@ -120,7 +119,7 @@
         <div
             class={cn(
                 "mt-3 transition-opacity",
-                !t.enabled && "pointer-events-none opacity-40"
+                !t.enabled && "opacity-45"
             )}
         >
             <Separator class="mb-3" />

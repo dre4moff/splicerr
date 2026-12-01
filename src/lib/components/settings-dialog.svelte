@@ -28,13 +28,17 @@
 
     import { clearTransposedCache } from "$lib/shared/store.svelte"
     import { globalAudio } from "$lib/shared/audio.svelte"
-    import { dawSync, notifyDawTempoChanged } from "$lib/shared/daw-sync.svelte"
+    import {
+        isBridgeRoutingActive,
+        notifyDawTempoChanged,
+        refreshBridgeInstalledState,
+    } from "$lib/shared/daw-sync.svelte"
 
     function updateStretchMode() {
         void saveConfig()
         clearTransposedCache()
-        if (dawSync.connected) notifyDawTempoChanged()
-        if (!dawSync.connected || !dawSync.playing) void globalAudio.reloadCurrent()
+        if (isBridgeRoutingActive()) notifyDawTempoChanged()
+        else void globalAudio.reloadCurrent()
     }
 
     let flashbangAudio = $state<HTMLAudioElement>(null!)
@@ -48,6 +52,7 @@
         try {
             bridgeInstalled = await invoke<boolean>("bridge_plugins_installed")
             bridgeInstallPaths = await invoke<string[]>("bridge_install_paths")
+            await refreshBridgeInstalledState()
         } catch (err) {
             bridgeInstallStatus = String(err)
         }

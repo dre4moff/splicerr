@@ -1,3 +1,4 @@
+import { invoke } from "@tauri-apps/api/core"
 import { appConfigDir, isAbsolute } from "@tauri-apps/api/path"
 import {
     exists,
@@ -38,6 +39,7 @@ const DEFAULT_CONFIG = {
     samples_dir: null as string | null,
     ui_theme: "system" as UITheme,
     ui_scale: 1,
+    always_on_top: false,
     cut_mp3_delay: true,
     repeat_audio: true,
     stretch_mode: "auto" as StretchMode,
@@ -96,8 +98,25 @@ export async function loadConfig() {
     // attribute mode-watcher doesn't track) is restored on startup, not just
     // the light/dark mode.
     updateTheme()
+    void invoke("set_always_on_top", { pinned: Boolean(config.always_on_top) }).catch(() => {})
 
     await validateSamplesDir()
+}
+
+export async function setWindowPinned(pinned: boolean) {
+    const next = Boolean(pinned)
+    config.always_on_top = next
+    void saveConfig()
+    try {
+        await invoke("set_always_on_top", { pinned: next })
+    } catch {
+        // ignore outside Tauri runtime
+    }
+    return next
+}
+
+export async function toggleAlwaysOnTop() {
+    return setWindowPinned(!config.always_on_top)
 }
 
 let configWrite: Promise<void> = Promise.resolve()

@@ -17,9 +17,10 @@
     import { assetIcons } from "$lib/shared/icons.svelte"
     import { handleSampleDrag, prefetchSampleDrag } from "$lib/shared/drag.svelte"
     import {
+        auditionSampleInBridge,
         dawSync,
-        isDawTransportActive,
-        setDawSyncedPlaybackEnabled,
+        isBridgeRoutingActive,
+        seekDawSampleRatio,
         toggleDawSyncedPlayback,
     } from "$lib/shared/daw-sync.svelte"
     import * as Popover from "$lib/components/ui/popover"
@@ -61,6 +62,7 @@
     } = $props()
 
     let menuOpen = $state(false)
+    let wasSelectedOnMouseDown = false
     const liked = $derived(isLiked(sampleAsset.uuid))
     // Which view the three-dots popover shows: the root menu or the picker.
     let menuView = $state<"root" | "collections">("root")
@@ -86,7 +88,7 @@
     const waveformProgress = $derived.by(() => {
         if (!selected) return 0
 
-        if (isDawTransportActive()) {
+        if (isBridgeRoutingActive()) {
             const progress =
                 dawSync.visualDuration > 0
                     ? dawSync.visualCurrentTime / dawSync.visualDuration
@@ -103,6 +105,30 @@
         return minutes + ":" + (seconds < 10 ? "0" : "") + seconds
     }
 
+    function handleRowClick(event: MouseEvent) {
+        const target = event.target as HTMLElement | null
+        if (!target) return
+        const interactive = target.closest(
+            'button, a, [role="presentation"], [aria-label="Waveform"], [data-bits-popover-trigger]'
+        )
+        if (interactive && !interactive.hasAttribute("data-row-click")) {
+            return
+        }
+        if (isBridgeRoutingActive()) {
+            if (wasSelectedOnMouseDown) {
+                toggleDawSyncedPlayback()
+            } else {
+                auditionSampleInBridge(sampleAsset)
+            }
+            return
+        }
+        if (playing) {
+            globalAudio.ref?.pause()
+        } else {
+            void globalAudio.playSampleAsset(sampleAsset)
+        }
+    }
+
     // Prepare the sample for dragging on press (not hover) so the native drag can
     // start synchronously — doing the descramble/write inside dragstart crashes on
     // macOS.
@@ -110,7 +136,7 @@
 
 <!-- The row prepares native dragging on press; its play/menu controls and the
      scroll area's keyboard handler provide the keyboard actions. -->
-<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions, a11y_click_events_have_key_events -->
 <div
     class={cn(
         "glass-row flex h-[72px] gap-4 items-center justify-between p-2 rounded-2xl focus:outline-none cursor-grab",
@@ -123,11 +149,13 @@
     role="group"
     aria-label={name}
     onmousedown={() => {
+        wasSelectedOnMouseDown = selected
         globalAudio.selectSampleAsset(sampleAsset, false)
-        if (!dawSync.connected) {
+        if (!isBridgeRoutingActive()) {
             prefetchSampleDrag(sampleAsset)
         }
     }}
+    onclick={handleRowClick}
     ondragstart={(event) => handleSampleDrag(event, sampleAsset)}
 >
     <PackPreview {pack} size={11} {onopenpack} />
@@ -136,14 +164,16 @@
         bind:ref={playButtonRef}
         class="group flex-shrink-0 focus:outline-none rounded-full bg-white/[0.06] hover:bg-white/[0.14]"
         size="icon-lg"
-        onmousedown={(event) => event.stopPropagation()}
+        onmousedown={(event) => {
+            wasSelectedOnMouseDown = selected
+            event.stopPropagation()
+        }}
         onclick={() => {
-            if (isDawTransportActive()) {
-                if (selected) {
+            if (isBridgeRoutingActive()) {
+                if (wasSelectedOnMouseDown) {
                     toggleDawSyncedPlayback()
                 } else {
-                    globalAudio.selectSampleAsset(sampleAsset, false)
-                    setDawSyncedPlaybackEnabled(true)
+                    auditionSampleInBridge(sampleAsset)
                 }
                 return
             }
@@ -153,7 +183,7 @@
                 : globalAudio.playSampleAsset(sampleAsset)
         }}
     >
-        {#if (selected && globalAudio.loading) || (loading.samplesCount && loading.samples.has(sampleAsset.uuid))}
+        {#if (selected && (isBridgeRoutingActive() ? dawSync.loadingSample : globalAudio.loading)) || (loading.samplesCount && loading.samples.has(sampleAsset.uuid))}
             <LoaderCircle class="animate-spin" />
         {:else if playing}
             <Pause />
@@ -176,6 +206,7 @@
             <Tooltip.Provider>
                 <Tooltip.Root>
                     <Tooltip.Trigger
+                        data-row-click="true"
                         class="overflow-clip text-nowrap cursor-grab text-[15px] font-medium text-foreground"
                     >
                         {name}
@@ -207,13 +238,7 @@
         src={sampleAsset.files[1]?.url ?? ""}
         progress={waveformProgress}
         onseek={(progress) => {
-            if (isDawTransportActive()) {
-                globalAudio.selectSampleAsset(sampleAsset, false)
-                return
-            }
-
-            const startTime = progress * (sampleAsset.duration / 1000)
-            globalAudio.playSampleAsset(sampleAsset, startTime)
+            seekDawSampleRatio(sampleAsset, progress)
         }}
         class="min-w-40 w-[220px] h-14 flex-grow md:block hidden"
     />
